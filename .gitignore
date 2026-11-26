@@ -29,3 +29,5 @@ outputs/*/*/pyspark/backups/
 
 # Session DB
 outputs/sessions.db
+# IBM manuals — not for public distribution
+corpus/raw/
