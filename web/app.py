@@ -198,51 +198,57 @@ def browser_result(result: dict):
 
 
 def recent_runs(limit: int = 30):
-    """Read the local index, with saved result folders as a portable fallback."""
+    """Merge indexed and portable saved runs, keeping one row per run ID."""
     database = OUTPUT_DIR / "sessions.db"
-    summaries = []
+    summaries = {}
     if database.is_file():
         try:
             with closing(sqlite3.connect(database)) as connection:
                 rows = connection.execute(
                     "SELECT run_id, job_name, status, completed_at, result_json "
-                    "FROM runs ORDER BY completed_at DESC LIMIT ?", (limit,)
+                    "FROM runs ORDER BY completed_at DESC"
                 ).fetchall()
             for run_id, job_name, status, completed_at, result_json in rows:
                 try:
                     saved = json.loads(result_json)
                 except (ValueError, TypeError):
                     saved = {}
-                summaries.append({
-                    "run_id": run_id,
-                    "job_name": job_name,
-                    "status": status,
+                if not isinstance(saved, dict):
+                    saved = {}
+                summaries[run_id] = {
+                    "run_id": run_id, "job_name": job_name, "status": status,
                     "completed_at": completed_at,
                     "review_required": bool(saved.get("review_required")),
-                })
-            return summaries
+                }
         except sqlite3.Error:
             pass
     for result_path in OUTPUT_DIR.glob("*/*/result.json"):
+        # An indexed run keeps its real completion time even if its files
+        # were copied or touched more recently.
+        if result_path.parent.name in summaries:
+            continue
         try:
             saved = json.loads(result_path.read_text(encoding="utf-8"))
             run_id = saved["run_id"]
             if not RUN_ID_PATTERN.fullmatch(run_id):
                 continue
-            if saved["job_name"] != result_path.parent.parent.name:
+            if (saved["job_name"] != result_path.parent.parent.name
+                    or run_id != result_path.parent.name):
                 continue
-            summaries.append({
-                "run_id": run_id,
-                "job_name": saved["job_name"],
+            if run_id in summaries:
+                continue
+            summaries[run_id] = {
+                "run_id": run_id, "job_name": saved["job_name"],
                 "status": saved.get("status", "failed"),
                 "completed_at": datetime.fromtimestamp(
                     result_path.stat().st_mtime, timezone.utc
                 ).isoformat(),
                 "review_required": bool(saved.get("review_required")),
-            })
+            }
         except (OSError, ValueError, TypeError, KeyError):
             continue
-    return sorted(summaries, key=lambda item: item["completed_at"], reverse=True)[:limit]
+    return sorted(summaries.values(),
+                  key=lambda item: item["completed_at"], reverse=True)[:limit]
 
 
 @app.get("/", include_in_schema=False)

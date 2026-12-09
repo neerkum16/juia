@@ -10,8 +10,10 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from agent.main import run_job
+from agent.output.diagram_generator import extract_files_from_dd
 from agent.parser.jcl_splitter import (
     detect_unsupported_jcl_constructs,
     split_jcl_into_steps,
@@ -43,11 +45,11 @@ class ParserContractTests(unittest.TestCase):
         self.assertEqual(sysin["inline_content"], " SORT FIELDS=COPY")
         self.assertEqual(step["sysin_content"], sysin["inline_content"])
 
-    def test_custom_delimiter_keeps_double_slash_data(self):
-        # With DLM, a record beginning // is data until the chosen marker.
+    def test_dd_data_custom_delimiter_keeps_double_slash_records(self):
+        # DD DATA retains // records until its custom delimiter.
         jcl = (
             "//S1 EXEC PGM=SORT\n"
-            "//SORTIN DD *,DLM=@@\n"
+            "//SORTIN DD DATA,DLM=@@\n"
             "//THIS IS AN INPUT RECORD\n"
             "@@\n"
             "//SYSIN DD *\n"
@@ -132,7 +134,7 @@ class ParserContractTests(unittest.TestCase):
         jcl = (
             "//REALJOB JOB 1\n"
             "//S1 EXEC PGM=SORT\n"
-            "//SORTIN DD *,DLM=@@\n"
+            "//SORTIN DD DATA,DLM=@@\n"
             "//FAKE JOB THIS IS AN INPUT RECORD\n"
             "@@\n"
             "//SYSIN DD *\n SORT FIELDS=COPY\n/*\n"
@@ -173,6 +175,117 @@ class ParserContractTests(unittest.TestCase):
         self.assertIn("RESIZE", query)
         self.assertIn("TOLEN", query)
 
+
+    def test_dd_data_preserves_embedded_jcl_without_creating_jobs_or_steps(self):
+        records = ("//INNER JOB CLASS=A,COND=(4,LT)\n"
+                   "//NEST EXEC PGM=IEFBR14\n"
+                   "// DD DSN=&SOMETHING\n"
+                   "//  DLM=@@\n"
+                   " /*\n"
+                   "LAST RECORD  ")
+        jcl = ("//OUTER JOB CLASS=A\n//S1 EXEC PGM=IEBGENER\n"
+               "//SYSUT1 DD DATA\n" + records + "\n/*\n"
+               "//SYSUT2 DD SYSOUT=*\n//SYSIN DD DUMMY\n"
+               "//S2 EXEC PGM=SORT\n//SYSIN DD *\n SORT FIELDS=COPY\n/*\n")
+        jobs = []
+        self.assertEqual(detect_unsupported_jcl_constructs(jcl, jobs), [])
+        self.assertEqual(jobs, ["OUTER"])
+        steps = split_jcl_into_steps(jcl)
+        self.assertEqual([step["step_name"] for step in steps], ["S1", "S2"])
+        self.assertEqual(steps[0]["dd_statements"][0]["inline_content"], records)
+        self.assertEqual(steps[0]["sysin_source"], "dummy")
+        self.assertEqual(steps[1]["sysin_content"], " SORT FIELDS=COPY")
+
+    def test_dd_star_still_ends_at_a_real_jcl_statement(self):
+        jcl = ("//OUTER JOB CLASS=A\n//S1 EXEC PGM=IEBGENER\n"
+               "//SYSUT1 DD *\nDATA RECORD\n"
+               "//SYSUT2 DD SYSOUT=*\n//SYSIN DD DUMMY\n")
+        step = split_jcl_into_steps(jcl)[0]
+        self.assertEqual(step["dd_statements"][0]["inline_content"], "DATA RECORD")
+        self.assertEqual([dd["ddname"] for dd in step["dd_statements"]],
+                         ["SYSUT1", "SYSUT2", "SYSIN"])
+        self.assertEqual(detect_unsupported_jcl_constructs(jcl), [])
+
+    def test_inline_dd_parameter_continuations_and_custom_delimiter(self):
+        for marker in ("*", "DATA"):
+            with self.subTest(marker=marker):
+                jcl = ("//OUTER JOB CLASS=A\n//S1 EXEC PGM=IEBGENER\n"
+                       f"//SYSUT1 DD {marker},\n"
+                       "//  DCB=(RECFM=FB,LRECL=80),\n//  DLM=@@\n"
+                       + ("//INNER JOB CLASS=A" if marker == "DATA" else "INPUT RECORD")
+                       + "\n/*\n@@\n//SYSIN DD DUMMY\n")
+                jobs = []
+                self.assertEqual(detect_unsupported_jcl_constructs(jcl, jobs), [])
+                self.assertEqual(jobs, ["OUTER"])
+                steps = split_jcl_into_steps(jcl)
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0]["dd_statements"][0]["inline_content"],
+                                 ("//INNER JOB CLASS=A" if marker == "DATA" else "INPUT RECORD")
+                                 + "\n/*")
+
+    def test_data_with_explicit_default_delimiter_keeps_double_slash_records(self):
+        jcl = ("//OUTER JOB CLASS=A\n//S1 EXEC PGM=IEBGENER\n"
+               "//SYSUT1 DD DATA,DLM='/*'\n"
+               "//INNER JOB CLASS=A\n/*\n//SYSIN DD DUMMY\n")
+        jobs = []
+        self.assertEqual(detect_unsupported_jcl_constructs(jcl, jobs), [])
+        self.assertEqual(jobs, ["OUTER"])
+        self.assertEqual(split_jcl_into_steps(jcl)[0]["dd_statements"][0]["inline_content"],
+                         "//INNER JOB CLASS=A")
+
+
+    def test_jes2_custom_dd_star_keeps_following_exec_steps(self):
+        for dd in ("//SYSIN DD *,DLM=@@\n",
+                   "//SYSIN DD *,\n//  DLM='@@'\n"):
+            with self.subTest(dd=dd):
+                jcl = ("//DEMO JOB CLASS=A\n//S1 EXEC PGM=SORT\n"
+                       + dd + " SORT FIELDS=COPY\n"
+                       "//S2 EXEC PGM=IDCAMS\n//SYSIN DD *\n LISTCAT\n/*\n")
+                steps = split_jcl_into_steps(jcl)
+                self.assertEqual([step["step_name"] for step in steps], ["S1", "S2"])
+                self.assertEqual(steps[0]["sysin_content"], " SORT FIELDS=COPY")
+                self.assertEqual(steps[1]["sysin_content"], " LISTCAT")
+                jobs = []
+                self.assertEqual(detect_unsupported_jcl_constructs(jcl, jobs), [])
+                self.assertEqual(jobs, ["DEMO"])
+
+    def test_jes2_custom_dd_star_keeps_following_dd_concatenation(self):
+        jcl = ("//DEMO JOB CLASS=A\n//S1 EXEC PGM=SORT\n"
+               "//SYSIN DD *,DLM=@@\n SORT FIELDS=COPY\n"
+               "//SORTIN DD DSN=PROD.FIRST,DISP=SHR\n"
+               "// DD DSN=PROD.SECOND,DISP=SHR\n"
+               "//SORTOUT DD DSN=PROD.OUTPUT,DISP=(NEW,CATLG,DELETE)\n")
+        step = split_jcl_into_steps(jcl)[0]
+        self.assertEqual(step["sysin_content"], " SORT FIELDS=COPY")
+        self.assertEqual(extract_files_from_dd(step),
+                         (["PROD.FIRST", "PROD.SECOND"], ["PROD.OUTPUT"]))
+        self.assertEqual(detect_unsupported_jcl_constructs(jcl), [])
+
+    def test_jes2_guard_sees_conditional_step_after_custom_dd_star(self):
+        jcl = ("//DEMO JOB CLASS=A\n//S1 EXEC PGM=SORT\n"
+               "//SYSIN DD *,DLM=@@\n SORT FIELDS=COPY\n"
+               "//S2 EXEC PGM=IDCAMS,COND=(4,LT)\n"
+               "//SYSIN DD *\n LISTCAT\n/*\n")
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "input.jcl"
+            source.write_text(jcl, encoding="utf-8")
+            decoder = Mock(side_effect=AssertionError("Must stop before loading the model"))
+            result = run_job(source, output_folder=Path(temp) / "outputs",
+                             decoder_factory=decoder)
+        decoder.assert_not_called()
+        self.assertEqual(result["status"], "incomplete", result["errors"])
+        self.assertEqual(result["manual_steps"], ["S1", "S2"])
+        self.assertTrue(any("conditional EXEC" in item for item in result["warnings"]))
+
+    def test_jes2_guard_sees_next_job_after_custom_dd_star(self):
+        jcl = ("//FIRST JOB CLASS=A\n//S1 EXEC PGM=SORT\n"
+               "//SYSIN DD *,DLM=@@\n SORT FIELDS=COPY\n"
+               "//SECOND JOB CLASS=A\n//S2 EXEC PGM=IDCAMS\n"
+               "//SYSIN DD *\n LISTCAT\n/*\n")
+        jobs = []
+        issues = detect_unsupported_jcl_constructs(jcl, jobs)
+        self.assertEqual(jobs, ["FIRST", "SECOND"])
+        self.assertTrue(any("2 JOB cards" in issue for issue in issues))
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,6 +69,7 @@ import json
 
 from agent.output.cross_step_contract import check_step_source_contract
 from agent.validator.python_static_checks import check_python_source
+from agent.parser.control_cards import format_auxiliary_control_cards
 
 
 # =============================================================================
@@ -203,6 +204,11 @@ Output Files : {', '.join(output_files) if output_files else '(none)'}
 {key_fields_text}
 === ORIGINAL MAINFRAME SYSIN ===
 {sysin_content if sysin_content else "(no SYSIN — catalog or copy operation)"}
+
+=== AUXILIARY CONTROL CARDS (also authoritative) ===
+{format_auxiliary_control_cards(original_step)}
+Validate filters and transformations in these DDs as well as the primary
+SYSIN/TOOLIN cards. ICETOOL USING associates an operator with its control DD.
 
 === OPERATIONS TO VALIDATE ===
 {operations_text}

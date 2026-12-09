@@ -71,6 +71,10 @@ import os
 # Used to: extract PGM= values and DSN= values from JCL parameters.
 import re
 
+from agent.parser.control_cards import (
+    auxiliary_control_ddnames, primary_control_ddname,
+)
+
 
 # =============================================================================
 # SECTION 2 — CONSTANTS
@@ -159,7 +163,10 @@ def is_continuation_line(line):
     # After //, check if the very next character is a space
     # which means the name field (columns 3+) is blank
     rest = line[2:]
-    return len(rest) > 0 and rest[0] == ' '
+    # An unnamed DD starts the next dataset in a concatenation. Its blank
+    # name field does not make it a continuation of the prior parameters.
+    return (len(rest) > 0 and rest[0] == ' '
+            and not re.match(r"\s+DD(?:\s|$)", rest, re.I))
 
 
 # =============================================================================
@@ -187,6 +194,9 @@ def parse_jcl_statement(line):
 
     # Split on whitespace — handles any number of spaces between fields
     parts = content.split()
+
+    if content.startswith(" ") and parts and parts[0].upper() == "DD":
+        return ("", "DD", " ".join(parts[1:]))
 
     if len(parts) == 0:
         return ("", "", "")
@@ -282,6 +292,11 @@ def inline_delimiter(parameters):
     return match.group(1).strip("'\"") if match else JCL_INLINE_END
 
 
+def inline_ends_on_jcl(parameters):
+    """In JES2, DD * ends at // even with DLM; DD DATA keeps // records."""
+    return bool(re.match(r"^\s*\*(?:\s*(?:,|$))", parameters))
+
+
 def detect_unsupported_jcl_constructs(jcl_text, job_cards=None):
     """Identify JCL features that require expansion before safe conversion.
 
@@ -294,19 +309,25 @@ def detect_unsupported_jcl_constructs(jcl_text, job_cards=None):
     issues = []
     job_count = 0
     in_inline = False
+    inline_parameters = ""
+    inline_records_started = False
     delimiter = JCL_INLINE_END
     last_operation = ""
     for raw_line in jcl_text.splitlines():
         line = raw_line.rstrip()
         if in_inline:
-            if is_continuation_line(line) and "DLM=" in line.upper():
-                delimiter = inline_delimiter(line[2:])
+            if (not inline_records_started and inline_parameters.rstrip().endswith(",")
+                    and is_continuation_line(line)):
+                inline_parameters += " " + line[2:].strip()
+                delimiter = inline_delimiter(inline_parameters)
                 continue
-            if line.strip() == delimiter:
+            if line == delimiter:
                 in_inline = False
-            elif delimiter == JCL_INLINE_END and is_jcl_statement(line):
+                continue
+            elif inline_ends_on_jcl(inline_parameters) and is_jcl_statement(line):
                 in_inline = False
             else:
+                inline_records_started = True
                 continue
         if not is_jcl_statement(line):
             continue
@@ -320,8 +341,8 @@ def detect_unsupported_jcl_constructs(jcl_text, job_cards=None):
                     f"Unsupported JCL {unnamed_control.group(1).upper()} statement: {line}"
                 )
                 continue
-            if last_operation == "EXEC" and re.search(r"\bCOND\s*=", line, re.I):
-                issues.append(f"Unsupported conditional EXEC: {line}")
+            if last_operation in {"JOB", "EXEC"} and re.search(r"\bCOND\s*=", line, re.I):
+                issues.append(f"Unsupported conditional {last_operation}: {line}")
             if last_operation == "EXEC" and re.search(r"\bPROC\s*=", line, re.I):
                 issues.append(f"Unexpanded procedure call: {line}")
             symbols = re.findall(r"(?<!&)&(?!&)([A-Za-z@$#][A-Za-z0-9@$#]*)", line)
@@ -342,8 +363,8 @@ def detect_unsupported_jcl_constructs(jcl_text, job_cards=None):
             issues.append(f"Unsupported JCL {op} statement: {line}")
         if op == "EXEC" and extract_pgm_from_exec(parameters).startswith("PROC:"):
             issues.append(f"Unexpanded procedure call: {line}")
-        if op == "EXEC" and re.search(r"\bCOND\s*=", parameters, re.I):
-            issues.append(f"Unsupported conditional EXEC: {line}")
+        if op in {"JOB", "EXEC"} and re.search(r"\bCOND\s*=", parameters, re.I):
+            issues.append(f"Unsupported conditional {op}: {line}")
         # A single ampersand denotes a symbolic parameter; doubled
         # ampersands denote temporary datasets and remain supported.
         symbols = re.findall(r"(?<!&)&(?!&)([A-Za-z@$#][A-Za-z0-9@$#]*)", line)
@@ -351,6 +372,8 @@ def detect_unsupported_jcl_constructs(jcl_text, job_cards=None):
             issues.append(f"Unresolved JCL symbolic parameter: {line}")
         if op == "DD" and is_inline_sysin(parameters):
             in_inline = True
+            inline_parameters = parameters
+            inline_records_started = False
             delimiter = inline_delimiter(parameters)
     if job_count > 1:
         issues.append(f"JCL contains {job_count} JOB cards; process one job per file")
@@ -648,6 +671,85 @@ def finish_inline_data_collection(current_step, current_dd,
         current_step["sysin_source"]  = SYSIN_SOURCE_INLINE
 
 
+def resolve_step_control_cards(step, cntl_folder, ambiguous_members):
+    """Resolve complete DD groups after parsing continuations/concatenations.
+
+    Primary control cards retain the existing sysin_* interface. Auxiliary
+    groups are kept separately so ICETOOL operators and DFSORT cards cannot
+    overwrite each other, and every model phase can inspect both.
+    """
+    groups = []
+    step["control_cards"] = groups
+
+    def resolve_group(ddname):
+        entries = [dd for dd in step["dd_statements"]
+                   if dd["ddname"].upper() == ddname]
+        if not entries:
+            return None
+        contents, sources, datasets, warnings = [], [], [], []
+        for dd in entries:
+            dd["is_control"] = True
+            parameters = dd["parameters"]
+            if dd["is_inline"]:
+                content, source, warning = dd["inline_content"], SYSIN_SOURCE_INLINE, ""
+            elif is_dummy_sysin(parameters):
+                content, source, warning = "", SYSIN_SOURCE_DUMMY, ""
+            elif is_external_sysin(parameters):
+                dsn = extract_dsn_from_parameters(parameters)
+                datasets.append(dsn)
+                content, source, warning = resolve_external_sysin(
+                    dsn, cntl_folder,
+                    allow_member_fallback=extract_member_from_dsn(dsn).upper()
+                    not in ambiguous_members,
+                )
+                dd["inline_content"] = content
+            else:
+                content, source = "", SYSIN_SOURCE_EXTERNAL_UNRESOLVED
+                warning = f"Cannot resolve {ddname} control DD: {parameters}"
+            contents.append(content)
+            sources.append(source)
+            if warning:
+                warnings.append(warning)
+        # Add only a missing record separator between datasets. Keep original
+        # blanks and trailing spaces, including when a member has no final LF.
+        combined = ""
+        for content in contents:
+            if combined and content and not combined.endswith("\n"):
+                combined += "\n"
+            combined += content
+        source = next(item for item in (
+            SYSIN_SOURCE_EXTERNAL_UNRESOLVED, SYSIN_SOURCE_INLINE,
+            SYSIN_SOURCE_EXTERNAL_RESOLVED, SYSIN_SOURCE_DUMMY,
+        ) if item in sources)
+        group = {"ddname": ddname, "content": combined, "source": source,
+                 "datasets": datasets, "warning": "\n".join(warnings)}
+        groups.append(group)
+        return group
+
+    primary = resolve_group(primary_control_ddname(step))
+    step.update(
+        sysin_content=primary["content"] if primary else "",
+        sysin_source=primary["source"] if primary else SYSIN_SOURCE_NONE,
+        sysin_dsn=", ".join(primary["datasets"]) if primary else "",
+        sysin_warning=primary["warning"] if primary else "",
+    )
+    try:
+        auxiliary_names = auxiliary_control_ddnames(step)
+    except ValueError as error:
+        step["unsupported_constructs"].append(str(error))
+        return
+    for name in auxiliary_names:
+        group = resolve_group(name)
+        if group is None:
+            step["unsupported_constructs"].append(
+                f"Missing auxiliary control DD {name} referenced by ICETOOL USING"
+            )
+        elif group["source"] == SYSIN_SOURCE_EXTERNAL_UNRESOLVED:
+            step["unsupported_constructs"].append(
+                f"Auxiliary control DD {name} is unresolved: {group['warning']}"
+            )
+
+
 # =============================================================================
 # SECTION 8 — MAIN SPLITTER FUNCTION
 # =============================================================================
@@ -717,14 +819,14 @@ def split_jcl_into_steps(jcl_text, cntl_folder=None):
         # =============================================================
         if collecting_inline:
             delimiter = inline_delimiter(current_dd["parameters"])
-            # DLM may be supplied on a continuation of DD *, before data.
-            if (not inline_buffer and is_continuation_line(line)
-                    and "DLM=" in line.upper()):
+            # DD parameters may continue before the first data record.
+            if (not inline_buffer and current_dd["parameters"].rstrip().endswith(",")
+                    and is_continuation_line(line)):
                 current_step["raw_lines"].append(line)
                 current_dd["parameters"] += " " + line[2:].strip()
                 continue
 
-            if line.strip() == delimiter:
+            if line == delimiter:
                 # /* found — end of inline data
                 finish_inline_data_collection(current_step, current_dd,
                                                inline_buffer, inline_ddname)
@@ -733,7 +835,7 @@ def split_jcl_into_steps(jcl_text, cntl_folder=None):
                 inline_ddname     = ""
                 continue
 
-            elif delimiter == JCL_INLINE_END and is_jcl_statement(line):
+            elif inline_ends_on_jcl(current_dd["parameters"]) and is_jcl_statement(line):
                 # New // statement — inline data ends implicitly
                 finish_inline_data_collection(current_step, current_dd,
                                                inline_buffer, inline_ddname)
@@ -777,24 +879,6 @@ def split_jcl_into_steps(jcl_text, cntl_folder=None):
                     continuation = line[2:].strip()
                     if current_dd is not None:
                         current_dd["parameters"] += " " + continuation
-                        ddname = current_dd["ddname"].upper()
-                        is_control = ddname == "SYSIN" or (
-                            ddname == "TOOLIN"
-                            and current_step.get("pgm", "").upper() == "ICETOOL"
-                        )
-                        # A DSN or inline marker may appear after DISP on a
-                        # continuation. Resolve it once the value is present.
-                        if is_control and is_external_sysin(current_dd["parameters"]):
-                            dsn = extract_dsn_from_parameters(current_dd["parameters"])
-                            member = extract_member_from_dsn(dsn).upper()
-                            content, source, warning = resolve_external_sysin(
-                                dsn, cntl_folder,
-                                allow_member_fallback=member not in ambiguous_members
-                            )
-                            current_step.update(sysin_dsn=dsn, sysin_content=content,
-                                                sysin_source=source, sysin_warning=warning)
-                            if source == SYSIN_SOURCE_EXTERNAL_RESOLVED:
-                                current_dd["inline_content"] = content
                     else:
                         current_step["exec_statement"] += " " + continuation
                         current_step["pgm"] = extract_pgm_from_exec(
@@ -844,19 +928,21 @@ def split_jcl_into_steps(jcl_text, cntl_folder=None):
             # ---------------------------------------------------------
             elif operation_upper == "DD" and current_step is not None:
 
+                concatenated = not name
+                if concatenated:
+                    if current_dd is None:
+                        current_step["unsupported_constructs"].append(
+                            "DD concatenation has no preceding named DD"
+                        )
+                        continue
+                    name = current_dd["ddname"]
                 new_dd = create_new_dd_entry(name, parameters)
+                if concatenated:
+                    new_dd["is_concatenation"] = True
                 current_step["dd_statements"].append(new_dd)
                 current_step["raw_lines"].append(line)
                 current_dd = new_dd
 
-                ddname_upper = name.upper()
-
-                # ICETOOL reads operators from TOOLIN. Store them in the
-                # established sysin_* step fields used by the decoder.
-                is_control_dd = ddname_upper == "SYSIN" or (
-                    ddname_upper == "TOOLIN"
-                    and current_step.get("pgm", "").upper() == "ICETOOL"
-                )
                 if is_inline_sysin(parameters):
                     # DD * can hold input data (for example SORTIN), not only
                     # utility control cards. Preserve it on its DD entry.
@@ -864,30 +950,6 @@ def split_jcl_into_steps(jcl_text, cntl_folder=None):
                     collecting_inline = True
                     inline_buffer = []
                     inline_ddname = name
-
-                if is_control_dd:
-
-                    if is_dummy_sysin(parameters):
-                        # DD DUMMY — no content, mark as dummy
-                        current_step["sysin_source"] = SYSIN_SOURCE_DUMMY
-
-                    elif is_external_sysin(parameters):
-                        # DD DSN=... — resolve from local cntl/ folder
-                        dsn = extract_dsn_from_parameters(parameters)
-                        current_step["sysin_dsn"] = dsn
-
-                        member = extract_member_from_dsn(dsn).upper()
-                        content, source, warning = resolve_external_sysin(
-                            dsn, cntl_folder,
-                            allow_member_fallback=member not in ambiguous_members
-                        )
-
-                        current_step["sysin_content"] = content
-                        current_step["sysin_source"]  = source
-                        current_step["sysin_warning"] = warning
-
-                        if source == SYSIN_SOURCE_EXTERNAL_RESOLVED:
-                            new_dd["inline_content"] = content
 
             # ---------------------------------------------------------
             # Any other statement inside a step
@@ -902,6 +964,8 @@ def split_jcl_into_steps(jcl_text, cntl_folder=None):
                                            inline_buffer, inline_ddname)
         completed_steps.append(current_step)
 
+    for step in completed_steps:
+        resolve_step_control_cards(step, cntl_folder, ambiguous_members)
     return completed_steps
 
 

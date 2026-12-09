@@ -368,6 +368,9 @@ def extract_files_from_dd(original_step):
 
     for dd in original_step.get("dd_statements", []):
 
+        # Control libraries describe transformations, not business-data flow.
+        if dd.get("is_control"):
+            continue
         ddname, parameters = read_dd_fields(dd)
 
         if ddname in SKIP_DDNAMES:

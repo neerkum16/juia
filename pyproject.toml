@@ -1,0 +1,28 @@
+[project]
+name = "juia"
+version = "0.1.0"
+description = "JCL Utility Intelligence Agent"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "pypdf",
+    "chromadb",
+    "langchain",
+    "langchain-community",
+    "sentence-transformers",
+    "anthropic",
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+    "httpx",
+]
+
+[dependency-groups]
+# Offline regression tests do not load the model or connect to external APIs.
+test = [
+    "fastapi",
+    "httpx",
+    "python-multipart",
+]
+
+[tool.uv]
+package = false

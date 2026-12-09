@@ -50,6 +50,8 @@
 # Used to: check if files/folders exist, list directory contents,
 #          build file paths that work on both Windows and Linux.
 import argparse
+import hashlib
+import json
 import os
 
 # time — built into Python, no install needed.
@@ -442,185 +444,117 @@ def ingest_batch_into_chromadb(collection, embedding_model,
 # Handles the full pipeline for a single file: read → clean → chunk → ingest.
 # =============================================================================
 
+def _complete_source_records(records, fingerprint=None, expected_count=None):
+    """Require one consistent manifest and every expected chunk, not one batch."""
+    ids = records.get("ids") or []
+    metadatas = records.get("metadatas") or []
+    if not ids or len(ids) != len(metadatas):
+        return False
+    first = metadatas[0]
+    if not isinstance(first, dict):
+        return False
+    count = first.get("expected_chunks")
+    stored_fingerprint = first.get("document_fingerprint")
+    source = first.get("source")
+    if (type(count) is not int or count <= 0 or len(ids) != count
+            or not isinstance(source, str) or not source
+            or not isinstance(stored_fingerprint, str)
+            or len(stored_fingerprint) != 64):
+        return False
+    if fingerprint is not None and stored_fingerprint != fingerprint:
+        return False
+    if expected_count is not None and count != expected_count:
+        return False
+    indices = set()
+    for chunk_id, metadata in zip(ids, metadatas):
+        if not isinstance(metadata, dict):
+            return False
+        index = metadata.get("chunk_index")
+        if (metadata.get("source") != source
+                or metadata.get("expected_chunks") != count
+                or metadata.get("document_fingerprint") != stored_fingerprint
+                or type(index) is not int or not 0 <= index < count
+                or chunk_id != make_chunk_id(source, index)):
+            return False
+        indices.add(index)
+    return len(indices) == count
+
+
 def process_one_document(collection, embedding_model,
-                          file_path, source_short_name, doc_type,
-                          already_ingested_sources):
+                         file_path, source_short_name, doc_type):
+    """Skip a complete matching source, or rebuild only that source's chunks.
+
+    Each chunk records the document fingerprint and expected total. A failed
+    batch therefore leaves an incomplete source which a normal rerun repairs.
+    Old collections without these fields are rebuilt one source at a time.
     """
-    Runs the full ingestion pipeline for one source document.
-
-    Steps:
-        1. Check if this document was already ingested (skip if so)
-        2. Extract text (PDF or plain text depending on doc_type)
-        3. Clean the text
-        4. Split into chunks
-        5. Add chunks to ChromaDB in batches
-
-    Parameters:
-        collection               : ChromaDB collection object
-        embedding_model          : loaded SentenceTransformer model
-        file_path                : full path to the file
-        source_short_name        : short name used in IDs and metadata
-        doc_type                 : "pdf" or "synthetic"
-        already_ingested_sources : set of source names already in the database
-                                   (used when RESET_DATABASE = False)
-
-    Returns:
-        chunks_added : number of chunks added to ChromaDB (integer)
-    """
-
-    # --- Step 1: Skip if already ingested and we are not resetting ---
-    if source_short_name in already_ingested_sources:
-        print(f"  [SKIP] {source_short_name} already in database — skipping")
+    raw_text = (extract_text_from_pdf(file_path) if doc_type == "pdf"
+                else read_text_file(file_path))
+    if not raw_text.strip():
+        print(f"  [WARN] No text extracted from {source_short_name}; skipping")
         return 0
-
-    # --- Step 2: Extract text based on file type ---
-    if doc_type == "pdf":
-        raw_text = extract_text_from_pdf(file_path)
-    else:
-        # doc_type == "synthetic" means a plain .txt file
-        raw_text = read_text_file(file_path)
-
-    # Guard: if the file had no extractable content, skip it
-    if len(raw_text.strip()) == 0:
-        print(f"  [WARN] No text extracted from {source_short_name} — skipping")
-        return 0
-
-    # --- Step 3: Clean the extracted text ---
-    # PDF text often has noise; synthetic files are already clean but
-    # running clean_extracted_text on them does no harm.
     cleaned_text = clean_extracted_text(raw_text)
-
-    # --- Step 4: Split the cleaned text into chunks ---
     chunks = split_text_into_chunks(
-        full_text    = cleaned_text,
-        chunk_size   = CHUNK_SIZE,
-        chunk_overlap = CHUNK_OVERLAP,
-        source_name  = source_short_name
+        cleaned_text, CHUNK_SIZE, CHUNK_OVERLAP, source_short_name,
     )
+    if not chunks:
+        print(f"  [WARN] Zero chunks for {source_short_name}; skipping")
+        return 0
+
+    # Include text and settings so a changed source/model/chunk layout cannot
+    # accidentally reuse chunks from an older ingestion.
+    fingerprint = hashlib.sha256(json.dumps({
+        "text": cleaned_text, "chunk_size": CHUNK_SIZE,
+        "chunk_overlap": CHUNK_OVERLAP, "model": EMBEDDING_MODEL_NAME,
+        "doc_type": doc_type, "manifest_version": 1,
+    }, sort_keys=True).encode("utf-8")).hexdigest()
+    existing = collection.get(where={"source": source_short_name},
+                              include=["metadatas"])
+    if _complete_source_records(existing, fingerprint, len(chunks)):
+        print(f"  [SKIP] {source_short_name} is complete and unchanged")
+        return 0
+    if existing.get("ids"):
+        # Never delete other sources or reset the collection for a retry.
+        collection.delete(where={"source": source_short_name})
+        print(f"  Rebuilding incomplete or changed source: {source_short_name}")
 
     print(f"    Chunks created : {len(chunks)}")
-
-    if len(chunks) == 0:
-        print(f"  [WARN] Zero chunks for {source_short_name} — skipping")
-        return 0
-
-    # --- Step 5: Add chunks to ChromaDB in batches ---
-
-    # We will collect chunks into batches of BATCH_SIZE before sending
-    current_batch_texts     = []
-    current_batch_ids       = []
-    current_batch_metadatas = []
-
-    # global_chunk_index counts chunks across the whole document
-    global_chunk_index = 0
-
-    # batches_added counts how many batches we have sent to ChromaDB
-    batches_added = 0
-
-    for chunk_text in chunks:
-
-        # Build a unique ID for this chunk
-        chunk_id = make_chunk_id(source_short_name, global_chunk_index)
-
-        # Build metadata for this chunk.
-        # Metadata is stored alongside the chunk and can be used to filter
-        # searches. For example: only search within "dfsort_apg" chunks.
-        chunk_metadata = {
-            "source"      : source_short_name,  # e.g. "dfsort_apg"
-            "doc_type"    : doc_type,            # "pdf" or "synthetic"
-            "chunk_index" : global_chunk_index   # position in document
-        }
-
-        # Add this chunk to the current batch
-        current_batch_texts.append(chunk_text)
-        current_batch_ids.append(chunk_id)
-        current_batch_metadatas.append(chunk_metadata)
-
-        global_chunk_index += 1
-
-        # When the batch is full, send it to ChromaDB and reset
-        if len(current_batch_texts) >= BATCH_SIZE:
-
-            ingest_batch_into_chromadb(
-                collection      = collection,
-                embedding_model = embedding_model,
-                batch_texts     = current_batch_texts,
-                batch_ids       = current_batch_ids,
-                batch_metadatas = current_batch_metadatas
-            )
-
-            batches_added += 1
-            print(f"    Batch {batches_added} sent "
-                  f"({global_chunk_index} chunks so far...)")
-
-            # Reset the batch lists for the next batch
-            current_batch_texts     = []
-            current_batch_ids       = []
-            current_batch_metadatas = []
-
-    # After the loop, there may be a partial batch left over.
-    # (The last batch is rarely exactly BATCH_SIZE chunks.)
-    if len(current_batch_texts) > 0:
-
+    for start in range(0, len(chunks), BATCH_SIZE):
+        batch = chunks[start:start + BATCH_SIZE]
+        ids = [make_chunk_id(source_short_name, index)
+               for index in range(start, start + len(batch))]
+        metadata = [{
+            "source": source_short_name, "doc_type": doc_type,
+            "chunk_index": index, "expected_chunks": len(chunks),
+            "document_fingerprint": fingerprint,
+        } for index in range(start, start + len(batch))]
         ingest_batch_into_chromadb(
-            collection      = collection,
-            embedding_model = embedding_model,
-            batch_texts     = current_batch_texts,
-            batch_ids       = current_batch_ids,
-            batch_metadatas = current_batch_metadatas
+            collection, embedding_model, batch, ids, metadata,
         )
-
-        batches_added += 1
-        print(f"    Final batch sent ({global_chunk_index} total chunks)")
-
-    return global_chunk_index
+        print(f"    Stored {start + len(batch)}/{len(chunks)} chunks")
+    return len(chunks)
 
 
 # =============================================================================
-# SECTION 9 — GET ALREADY-INGESTED SOURCES
-# When RESET_DATABASE = False, we need to know what is already in ChromaDB.
+# SECTION 9 - GET COMPLETELY INGESTED SOURCES
 # =============================================================================
+
 
 def get_already_ingested_sources(collection):
-    """
-    Queries ChromaDB to find which source documents are already stored.
-
-    This is used when RESET_DATABASE = False so we can skip files
-    that were already processed in a previous run.
-
-    Parameters:
-        collection : ChromaDB collection object
-
-    Returns:
-        A Python set of source short names already in the database.
-        Example: {"dfsort_apg", "idcams", "dfsort_patterns"}
-
-    How it works:
-        collection.get() fetches all stored chunks with their metadata.
-        We look at the "source" field of each chunk's metadata.
-        Using a Python set automatically deduplicates the values.
-    """
-
-    # Check how many items are in the collection first
-    item_count = collection.count()
-
-    if item_count == 0:
-        # Empty collection — nothing has been ingested yet
+    """Report only sources with all expected chunk IDs and consistent metadata."""
+    records = collection.get(include=["metadatas"])
+    ids, metadatas = records.get("ids") or [], records.get("metadatas") or []
+    if len(ids) != len(metadatas):
         return set()
-
-    # Fetch all chunks — we only need their metadata, not the text or embeddings
-    # include=["metadatas"] tells ChromaDB to only return metadata (faster)
-    result = collection.get(include=["metadatas"])
-
-    # Build a set of unique source names from the metadata
-    # A Python set is like a list but automatically removes duplicates
-    sources_found = set()
-
-    for metadata in result["metadatas"]:
-        if "source" in metadata:
-            sources_found.add(metadata["source"])
-
-    return sources_found
+    sources = {}
+    for chunk_id, metadata in zip(ids, metadatas):
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("source"), str):
+            continue
+        group = sources.setdefault(metadata["source"], {"ids": [], "metadatas": []})
+        group["ids"].append(chunk_id)
+        group["metadatas"].append(metadata)
+    return {source for source, group in sources.items()
+            if _complete_source_records(group)}
 
 
 # =============================================================================
@@ -710,9 +644,9 @@ def main(reset_database=RESET_DATABASE):
     already_ingested = get_already_ingested_sources(collection)
 
     if len(already_ingested) == 0:
-        print("      Database is empty — all files will be processed")
+        print("      No complete sources found; partial sources will be rebuilt")
     else:
-        print(f"      Already in database : {sorted(already_ingested)}")
+        print(f"      Complete sources (fingerprints rechecked): {sorted(already_ingested)}")
 
     # -------------------------------------------------------------------------
     # Step 5 — Process all documents
@@ -746,7 +680,6 @@ def main(reset_database=RESET_DATABASE):
             file_path                = full_path,
             source_short_name        = source_short_name,
             doc_type                 = "pdf",
-            already_ingested_sources = already_ingested
         )
 
         ingestion_results[source_short_name] = chunks_added
@@ -773,7 +706,6 @@ def main(reset_database=RESET_DATABASE):
             file_path                = full_path,
             source_short_name        = source_short_name,
             doc_type                 = "synthetic",
-            already_ingested_sources = already_ingested
         )
 
         ingestion_results[source_short_name] = chunks_added

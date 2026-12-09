@@ -67,6 +67,8 @@ import os
 # client.messages.create() sends a prompt and returns a response.
 import anthropic
 
+from agent.parser.control_cards import format_auxiliary_control_cards
+
 
 # =============================================================================
 # SECTION 2 — CONFIGURATION
@@ -241,6 +243,10 @@ Utility Type : {utility_type}
 === SYSIN CONTROL CARDS {sysin_label} ===
 {sysin_display}
 
+=== AUXILIARY CONTROL CARDS ===
+{format_auxiliary_control_cards(step)}
+These DDs contain instructions, not business-data inputs or outputs.
+
 === REFERENCE DOCUMENTATION ===
 The following excerpts from IBM manuals are provided to help you correctly
 interpret the control card syntax, field format codes (CH, ZD, PD, BI),
@@ -252,7 +258,9 @@ comparison operators, and statement parameters:
 Analyse the SYSIN control cards using the reference documentation above.
 Identify every business rule, filter condition, sort key, output split,
 field transformation, and data operation.
-Use the supplied SYSIN as the source of truth. For DFSORT SUM, identify the
+Use the supplied SYSIN and auxiliary control cards as the source of truth.
+Apply each ICETOOL USING operand's corresponding control DD, including its
+filters and transformations. For DFSORT SUM, identify the
 SORT control fields separately from the fields being summed. Records sharing
 the same SORT key must be aggregated even when their SUM-field values differ.
 Do not infer an additional sort key from the SUM card.
@@ -534,6 +542,7 @@ def decode_with_claude(step, rag_context, api_client):
     decoded_data["sysin_dsn"]     = step.get("sysin_dsn", "")
     decoded_data["decode_status"] = DECODE_STATUS_SUCCESS
     decoded_data["sysin_content"] = step.get("sysin_content", "")
+    decoded_data["control_cards"] = step.get("control_cards", [])
     decoded_data["dd_statements"] = [
         {"ddname": dd.get("ddname", ""), "parameters": dd.get("parameters", "")}
         for dd in step.get("dd_statements", [])

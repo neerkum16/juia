@@ -46,6 +46,7 @@ import tempfile
 import time
 
 from agent.validator.python_static_checks import check_python_source
+from agent.parser.control_cards import format_auxiliary_control_cards
 
 from agent.validator.code_validator import (
     validate_generated_code,
@@ -137,6 +138,11 @@ Utility Type : {utility_type}
 
 === ORIGINAL MAINFRAME SYSIN (the ground truth) ===
 {sysin_content if sysin_content else "(no SYSIN — catalog or copy operation)"}
+
+=== AUXILIARY CONTROL CARDS (also ground truth) ===
+{format_auxiliary_control_cards(original_step)}
+Preserve these filters and transformations when fixing the code. ICETOOL
+USING associates an operator with its corresponding control DD.
 
 === FAILED VALIDATION CHECKS ===
 {failed_checks_text}

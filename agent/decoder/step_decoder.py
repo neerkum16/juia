@@ -56,6 +56,7 @@ from agent.parser.jcl_splitter import (
 )
 
 from agent.parser.utility_classifier import UTILITY_PROGRAM
+from agent.parser.control_cards import format_auxiliary_control_cards
 
 
 # =============================================================================
@@ -218,6 +219,9 @@ class DecoderSession:
         # Decision 5: Has SYSIN content — run RAG + Claude
         # -----------------------------------------------------------------
         sysin_content = step.get("sysin_content", "")
+        auxiliary_cards = format_auxiliary_control_cards(step)
+        if auxiliary_cards != "(none)":
+            sysin_content += "\n\n" + auxiliary_cards
 
         # Step 5a: Retrieve relevant documentation from ChromaDB
         rag_context = ""

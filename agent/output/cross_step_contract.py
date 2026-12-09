@@ -266,13 +266,17 @@ def check_cross_step_contracts(steps_data, code_paths):
             continue
         for attribute in ("storage_path", "primary_key", "table_name"):
             values = bindings[dataset][attribute]
-            if len(values) < 2:
-                if attribute == "storage_path" or (attribute == "primary_key" and values):
-                    issues.append({"code": "CONTRACT_UNVERIFIED", "severity": "warning",
-                                   "dataset": dataset,
-                                   "contract": attribute, "steps": sorted(step_names),
-                                   "message": f"{attribute} is not explicit in at least two generated steps"})
-                continue
+            declaring_steps = {name for name, _ in values}
+            missing_steps = sorted(step_names - declaring_steps)
+            required = attribute == "storage_path" or (
+                attribute == "primary_key" and bool(values)
+            )
+            if required and missing_steps:
+                issues.append({"code": "CONTRACT_UNVERIFIED", "severity": "warning",
+                               "dataset": dataset, "contract": attribute,
+                               "steps": sorted(step_names), "missing_steps": missing_steps,
+                               "message": f"{dataset}: {attribute} is not explicit for "
+                                          f"generated step(s): {', '.join(missing_steps)}"})
             if len({_normalize(attribute, value) for _, value in values}) > 1:
                 detail = ", ".join(f"{step}={value!r}" for step, value in values)
                 issues.append({"code": "CONTRACT_CONFLICT", "severity": "error",

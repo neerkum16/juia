@@ -66,6 +66,7 @@ import re
 import anthropic
 
 from agent.validator.python_static_checks import check_python_source
+from agent.parser.control_cards import format_auxiliary_control_cards
 
 
 # =============================================================================
@@ -309,6 +310,9 @@ Output files : {output_files_text}
 === ORIGINAL MAINFRAME SYSIN CONTROL CARDS ===
 {sysin_content if sysin_content else "(no control cards — catalog operation or copy)"}
 
+=== AUXILIARY CONTROL CARDS ===
+{format_auxiliary_control_cards(original_step)}
+
 === PYSPARK HINT (one-liner from decoder — expand this into full code) ===
 {pyspark_hint if pyspark_hint else "(no hint available)"}
 
@@ -372,6 +376,8 @@ Produce a single Python file containing:
 
 IMPORTANT RULES:
 - Return ONLY valid Python code. No markdown, no code fences, no explanation.
+- Implement auxiliary control cards with the primary SYSIN/TOOLIN cards.
+  In ICETOOL, apply each USING operand's control DD to that operator.
 - Treat the ORIGINAL MAINFRAME SYSIN as authoritative if decoder prose, notes,
   or the one-line PySpark hint disagree with it. Do not carry a stale decoded
   sort key into the generated implementation.

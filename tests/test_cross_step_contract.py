@@ -158,5 +158,50 @@ TARGET_PATH = "/data/wire/work/input_ksds/"
             self.assertEqual(clean["status"], "PASS")
 
 
+    def _check_shared_dataset(self, sources):
+        steps, paths = [], {}
+        with tempfile.TemporaryDirectory() as folder:
+            for index, source in enumerate(sources, 1):
+                name = f"S{index}"
+                path = Path(folder) / f"{name}.py"
+                path.write_text(source, encoding="utf-8")
+                paths[name] = str(path)
+                steps.append({"original": {
+                    "step_name": name, "utility_type": "DFSORT",
+                    "dd_statements": [{"ddname": "SORTOUT",
+                                       "parameters": "DSN=SHARED.DATA,DISP=MOD"}],
+                }, "decoded": {}})
+            return check_cross_step_contracts(steps, paths)
+
+    def test_three_step_paths_require_every_participant(self):
+        known = 'TARGET_PATH = "/data/shared"\n'
+        report = self._check_shared_dataset([known, known, "pass\n"])
+        self.assertEqual(report["status"], "UNVERIFIED")
+        issue = next(item for item in report["issues"]
+                     if item["contract"] == "storage_path")
+        self.assertEqual(issue["missing_steps"], ["S3"])
+        self.assertEqual(issue["steps"], ["S1", "S2", "S3"])
+
+    def test_three_matching_step_paths_pass(self):
+        report = self._check_shared_dataset(['TARGET_PATH = "/data/shared"\n'] * 3)
+        self.assertEqual(report, {"status": "PASS", "issues": []})
+
+    def test_third_step_missing_primary_key_is_unverified(self):
+        path = 'TARGET_PATH = "/data/shared"\n'
+        keyed = path + 'KSDS_PRIMARY_KEY = ["record_key"]\n'
+        report = self._check_shared_dataset([keyed, keyed, path])
+        self.assertEqual(report["status"], "UNVERIFIED")
+        self.assertEqual([(issue["contract"], issue["missing_steps"])
+                          for issue in report["issues"]], [("primary_key", ["S3"])])
+
+    def test_conflict_fails_even_when_another_participant_is_unverified(self):
+        report = self._check_shared_dataset([
+            'TARGET_PATH = "/data/first"\n',
+            'TARGET_PATH = "/data/second"\n', "pass\n",
+        ])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual({issue["code"] for issue in report["issues"]},
+                         {"CONTRACT_CONFLICT", "CONTRACT_UNVERIFIED"})
+
 if __name__ == "__main__":
     unittest.main()
