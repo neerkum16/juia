@@ -1,0 +1,4 @@
+# Environment for the executed semantic tests (tests/semantics).
+# Kept separate from requirements.txt: the product does not need Spark.
+# Tested with Python 3.14.2 and OpenJDK 25 on Linux.
+pyspark>=4.3.0,<5

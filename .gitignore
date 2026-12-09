@@ -33,3 +33,4 @@ outputs/sessions.db
 # Copyrighted IBM manuals and excerpts derived from them; not redistributed
 corpus/raw/
 corpus/extracted/*.pdf
+venv-spark/
