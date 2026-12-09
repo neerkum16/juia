@@ -1,683 +1,552 @@
 # JUIA — JCL Utility Intelligence Agent
 
-A locally-run AI agent that decodes IBM mainframe JCL utility steps into
-plain English business rules and generates modern PySpark equivalents.
+JUIA reads an IBM mainframe JCL job, decodes the business logic inside its utility steps
+(DFSORT, ICETOOL, IDCAMS, IEBGENER, IEBCOPY), and produces PySpark equivalents, a data
+lineage diagram, and a migration specification. Parsing, retrieval, and artifact writing run
+locally. Decoding, generation, correction, and validation call the Claude API.
+
+**Status: generated code is reviewed, not executed.** Every run records
+`runtime_verified: false` and `validation_method: model_review_and_static_checks`. Treat all
+generated PySpark as a draft that requires human review and a Spark test run. See
+[Known limitations](#11-known-limitations).
 
 ---
 
-## What Problem This Solves
+## Contents
 
-Every mainframe batch job contains utility steps — DFSORT, IDCAMS, IEBGENER,
-IEBCOPY — that hold critical business logic inside control cards. These steps
-are ignored by every existing COBOL migration tool. A JCL job with 25 steps
-might have 18 utility steps and 4 COBOL steps. The industry migrates the 4
-COBOL steps and leaves the 18 utility steps as undocumented tribal knowledge.
-
-JUIA reads a JCL job, attempts to decode supported utility steps, and produces:
-
-- Plain English business rule for each step
-- Data lineage diagram showing file flow across all steps
-- PySpark equivalent code per step
-- A structured migration specification document (`.md`)
-
----
-
-## Tech Stack
-
-| Component | Technology |
-|---|---|
-| LLM | Claude API (`claude-sonnet-4-6`) via Anthropic |
-| Vector Database | ChromaDB (local, no Docker required) |
-| Embeddings | `sentence-transformers` — `all-MiniLM-L6-v2` (local CPU) |
-| PDF Processing | `pypdf` |
-| Session Memory | SQLite (built into Python) |
-| API Framework | FastAPI + local HTML/CSS/JavaScript interface |
-| Language | Python 3.12-3.14 (3.13 recommended) |
-| Environment | Windows PowerShell or Linux/Codespaces, venv |
+1. [Overview](#1-overview)
+2. [How it works](#2-how-it-works)
+3. [Requirements](#3-requirements)
+4. [Installation](#4-installation)
+5. [Build the knowledge base](#5-build-the-knowledge-base)
+6. [Convert a JCL job](#6-convert-a-jcl-job)
+7. [Web interface](#7-web-interface)
+8. [Tests](#8-tests)
+9. [Legacy phase drivers](#9-legacy-phase-drivers)
+10. [Reference](#10-reference)
+11. [Known limitations](#11-known-limitations)
+12. [Data handling and security](#12-data-handling-and-security)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Development status](#14-development-status)
+15. [License and notices](#15-license-and-notices)
 
 ---
 
-## Project Structure
+## 1. Overview
 
-```text
-juia/
-├── agent/                        # Parser, decoder, generator, validator,
-│   ├── main.py                   # output writers, and SQLite run store
-│   ├── parser/
-│   ├── decoder/
-│   ├── generator/
-│   ├── validator/
-│   ├── memory/
-│   └── output/
-├── web/                          # Phase 8 FastAPI server and static interface
-├── docs/                         # Front end design
-├── scripts/                      # Corpus tools, legacy phase drivers,
-│   ├── run_all_jcl.sh            # and sequential batch wrappers
-│   └── run_all_jcl.ps1
-├── tests/                        # Automated regression tests
-├── jcl/
-│   ├── DATE.jcl
-│   ├── IFTRAIL.jcl
-│   └── TEST.jcl                # Stable nine-step demo/test input
-├── cntl/                         # External SYSIN members for the sample
-├── corpus/
-│   ├── raw/                      # Source manuals
-│   ├── extracted/                # Focused PDFs for corpus ingestion
-│   ├── synthetic/                # Annotated patterns for ingestion
-│   └── vectordb/                 # Generated locally; ignored by Git
-├── outputs/                      # Per-run results and SQLite run index
-├── requirements.txt
-└── README.md
+A batch job often contains more utility steps than program steps. Control cards in those
+utility steps hold filters, sort keys, record splits, aggregations, and file-loading rules.
+COBOL migration tooling rarely documents them, so the logic survives only in the JCL.
+
+JUIA targets that gap. For each supported utility step it produces:
+
+- A plain-English business rule.
+- The key fields (offset, length, format, business meaning) the control cards reference.
+- A PySpark function that implements the rule.
+- A validation record (model review plus static checks).
+- A data lineage diagram for the whole job (Mermaid).
+- A Markdown migration specification for the whole job.
+
+JUIA does not:
+
+- Decode COBOL, Assembler, or PL/I program steps. They are listed as manual work.
+- Generate packed-decimal decoding or EBCDIC transcoding. Generated functions expect
+  decoded numeric columns and transcoded text.
+- Execute generated code.
+
+---
+
+## 2. How it works
+
+```
+ JCL file ──► Parser ──► Classifier ──► Decoder ──► Generator ──► Validator ──► Output
+ (+ cntl/)    steps,      DFSORT,        RAG +       one PySpark    model review,   spec .md,
+              DD, SYSIN   IDCAMS, ...    Claude      file / step    correction,     lineage .mmd,
+                                                                    cross-step      result.json,
+                                                                    checks          SQLite index
+                                  ▲
+                                  │
+                       ChromaDB: IBM manual excerpts + synthetic pattern files
 ```
 
-The local front end runs through `web.app`. A backend installation needs `agent/`,
-`requirements.txt`, the input JCL and CNTL files, an ingested local
-`corpus/vectordb/`, a writable output directory, and `ANTHROPIC_API_KEY` in the
-runtime environment. Generated PySpark requires a separately configured Spark
-runtime and input/output storage before execution.
+| Stage | Location | Behavior |
+|---|---|---|
+| Parse | `agent/parser/` | Splits JCL into steps. Reads DD statements. Collects SYSIN from inline data (`DD *`), from an external member resolved in `cntl/`, or records `DUMMY` / none. |
+| Classify | `agent/parser/` | Maps `PGM=` to DFSORT, ICETOOL, IDCAMS, IEBGENER, IEBCOPY, or PROGRAM. Falls back to SYSIN keywords. |
+| Decode | `agent/decoder/` | Retrieves relevant manual chunks from ChromaDB, filtered by utility. Sends the control cards plus chunks to Claude. Returns a structured decode. Straight copies (`SYSIN DD DUMMY`) and PROGRAM steps skip the model. |
+| Generate | `agent/generator/` | Produces one documented PySpark module per decoded step. |
+| Validate | `agent/validator/` | Reviews each module against the original control cards. On failure, requests corrections, up to three attempts. A step still failing is marked `REVIEW`. Checks explicit path and key contracts shared between steps. |
+| Output | `agent/output/`, `agent/memory/` | Writes the spec, lineage diagram, JSON results, and a SQLite run index. |
+| Orchestrate | `agent/main.py` | Runs the stages per job, writes one folder per run, assigns the final status. |
 
 ---
 
-## Setup
+## 3. Requirements
 
-### Prerequisites
+- Python 3.14.2 (the version this project is tested with).
+- An Anthropic API key in the `ANTHROPIC_API_KEY` environment variable.
+- Internet access for the first embedding-model download and for API calls.
+- The four IBM manuals listed in [`corpus/README.md`](corpus/README.md). They are not stored
+  in this repository.
+- Linux or Codespaces with Bash, or Windows PowerShell.
+- Optional: a Spark runtime and JDK, only to execute the generated PySpark. JUIA itself does
+  not need them.
 
-- Python 3.12-3.14; Python 3.13 is the recommended default in .python-version
-- Bash on Linux/Codespaces or PowerShell on Windows for batch operation
-- Anthropic API key available to the process as `ANTHROPIC_API_KEY`
+---
 
-### First-Time Setup
+## 4. Installation
 
-From the project root, create a virtual environment and install dependencies:
+Run all commands from the project root.
 
 ```bash
 # Linux / Codespaces
-python3.13 -m venv venv
+python -m venv venv
 source venv/bin/activate
-python -m pip install --require-hashes -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements.txt
 ```
 
 ```powershell
 # Windows PowerShell
-py -3.13 -m venv venv
+python -m venv venv
 .\venv\Scripts\Activate.ps1
-python -m pip install --require-hashes -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements.txt
+```
+
+If PowerShell blocks activation: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
+
+Installing CPU-only `torch` first avoids several GB of CUDA packages the embedding model does
+not use. If no CPU wheel exists for your Python version, run only
+`python -m pip install -r requirements.txt`.
+
+Verify the install:
+
+```bash
+python -m pip check
 ```
 
 ### API key
 
-Provide `ANTHROPIC_API_KEY` through the Codespaces or host environment before
-running a live conversion. The application reads `os.environ` directly; it
-does not automatically load a `.env` file. Do not commit credentials.
-
-### Reproducible dependencies
-
-`pyproject.toml` declares the dependencies and supported Python range.
-`uv.lock` locks direct and transitive versions across that range.
-`requirements.txt` is exported from the lock with exact versions and artifact
-hashes, so the pip installation commands above require those hashes.
-Commit all three files when dependencies change. The full application still
-requires an ingested corpus and API credentials for a live conversion.
-
-For intentional dependency edits, regenerate the lock and pip export with
-the resolver version used for this change:
+The application reads `os.environ` directly. It does not load `.env`.
 
 ```bash
-python -m pip install uv==0.13.10
-uv lock
-uv export --locked --no-emit-project --no-header --output-file requirements.txt
+# Linux
+export ANTHROPIC_API_KEY="your_key"
+```
+```powershell
+# Windows PowerShell
+$env:ANTHROPIC_API_KEY = "your_key"
 ```
 
-To intentionally upgrade already locked versions, use `uv lock --upgrade`,
-then export again, review the dependency diff, and run the regression suite.
-See the [uv locking documentation](https://docs.astral.sh/uv/concepts/projects/sync/).
-
-The lightweight test group runs the offline suite without installing the
-embedding stack or downloading a model:
+In Codespaces, add `ANTHROPIC_API_KEY` as a Codespaces secret for the repository and restart
+the codespace. Check without printing the key:
 
 ```bash
-uv sync --locked --only-group test
-uv run --locked --only-group test python -B -m unittest discover -s tests
+python -c "import os; print('key set' if os.environ.get('ANTHROPIC_API_KEY') else 'key MISSING')"
 ```
 
-This test environment is separate from a full application environment.
-`httpx` supports the web route tests.
+### Dependency files
+
+`requirements.txt` lists the direct dependencies. `requirements.lock` holds the exact versions
+from a working environment (Python 3.14.2, Linux, CPU-only torch). To reproduce it exactly:
+
+```bash
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock
+```
+
+### Fresh clones
+
+`venv/` and `corpus/vectordb/` are not in the repository. After cloning, create the
+environment and rebuild the knowledge base ([Section 5](#5-build-the-knowledge-base)).
 
 ---
 
-## Recommended run and test order
+## 5. Build the knowledge base
 
-Run all commands from the project root. After the first-time setup above,
-use this sequence:
+The knowledge base is a local ChromaDB collection (`juia_corpus`) built from excerpts of four
+IBM manuals plus annotated pattern files. Build it once per clone.
 
-| Order | Action | Required inputs | Expected result |
-|---|---|---|---|
-| 1 | Run the offline regression suite below | Test dependencies, repository files, `jcl/TEST.jcl`, and `cntl/` | `Ran ... tests` followed by `OK`; exit code 0 |
-| 2 | Run `python scripts/test_parser.py` | Sample JCL and its two CNTL members | Nine classified steps, both external SYSIN members resolved, no missing SYSIN members |
-| 3 | Prepare the corpus: extract if needed, then ingest | Four extracted manual PDFs and three synthetic pattern files; full application dependencies | A populated `juia_corpus` collection in `corpus/vectordb/` |
-| 4 | Run `python scripts/verify_rag.py` | Populated vector database and local embedding model | Retrieval summary and `outputs/rag_verification_report.txt`; inspect ratings and expected source matches |
-| 5 | Optionally run the live phase checks in the order below | Corpus, API key, sample JCL/CNTL, and the preceding phase's outputs | Decoded JSON, generated code, validation report, and assembled specification |
-| 6 | Run the end-to-end CLI or web workflow below | One JCL job, all referenced control cards, corpus, and API key | A fresh run ID and artifacts under `outputs/<job_name>/<run_id>/` |
-| 7 | Review the new run's results | Its `result.json`, `validation.json`, code, lineage, and specification | Identify errors, manual steps, review steps, and unverified cross-step contracts |
+### Step 1: Obtain the manuals
 
-Corpus extraction and ingestion are setup work, not tests to repeat for every
-job. After setup, the normal sequence is **offline tests -> end-to-end run ->
-review outputs**. Repeat ingestion and retrieval verification when the corpus
-changes. The live phase checks are useful for diagnosing one phase; the
-orchestrator runs those phases itself and does not consume their shared files.
+Download the four PDFs listed in [`corpus/README.md`](corpus/README.md) into `corpus/raw/`
+using the filenames shown there. The page ranges in `scripts/extract_chapters.py` assume those
+exact editions.
 
-### Offline regression tests
-
-With the full application virtual environment active:
-
-```bash
-python -B -m unittest discover -s tests -v
-```
-
-For a lightweight test-only installation, use the `uv` commands in
-[Reproducible dependencies](#reproducible-dependencies). Those commands manage
-`.venv`; the full pip setup above uses `venv`. Reactivate the full environment
-before ingestion or live conversion.
-
-The tests in `tests/` are independent: **there is no required execution order**
-and none consumes output from another test. They use mocked API/model/database
-components and temporary output folders. They need no API key, downloaded
-embedding model, populated vector database, running web server, Spark runtime,
-or saved conversion artifacts. Success is `OK` with exit code 0. Some tests
-deliberately exercise failures and print `[ERROR]`, `FAIL`, or correction
-messages from mocked components; judge the final unittest summary and process
-exit code. Resolve any failures/errors reported by unittest before a live run.
-
-To diagnose failures by layer, run the following groups in this suggested
-order instead of discovery. Together they cover all current test modules.
-
-| Group | Test modules | What they check |
-|---|---|---|
-| 1. Inputs and corpus recovery | `test_parser_contracts`, `test_jcl_inputs`, `test_control_card_integrity`, `test_ingestion_recovery` | JCL parsing, control-card resolution/order, unsupported constructs, and safe recovery of interrupted ingestion |
-| 2. AI responses and generated files | `test_ai_response_contracts`, `test_generator_paths`, `test_correction_loop` | Response structure, static checks, output isolation, correction retries, and preservation of code on invalid corrections |
-| 3. Outputs and shared datasets | `test_lineage`, `test_output_contract`, `test_cross_step_contract` | Dataset flow, specification output, shared paths/keys, placeholders, and recognizable semantic hazards |
-| 4. Integrated backend | `test_orchestrator`, `test_run_integrity`, `test_skipped_result` | Mocked end-to-end handoffs, run status/artifacts, saved-run lookup, and skipped-step handling |
-| 5. Web interface | `test_web` | HTTP routes, uploads, readiness, task handling, saved runs, and artifact access using a test client |
-
-```bash
-# 1. Inputs and corpus recovery
-python -B -m unittest tests.test_parser_contracts tests.test_jcl_inputs tests.test_control_card_integrity tests.test_ingestion_recovery -v
-# 2. AI responses and generated files
-python -B -m unittest tests.test_ai_response_contracts tests.test_generator_paths tests.test_correction_loop -v
-# 3. Outputs and shared datasets
-python -B -m unittest tests.test_lineage tests.test_output_contract tests.test_cross_step_contract -v
-# 4. Integrated backend
-python -B -m unittest tests.test_orchestrator tests.test_run_integrity tests.test_skipped_result -v
-# 5. Web interface
-python -B -m unittest tests.test_web -v
-```
-
-These `python` commands work in both PowerShell and Bash. To run one module,
-for example, use `python -B -m unittest tests.test_parser_contracts -v`.
-
-## Preparing the corpus and checking individual phases
-
-All commands run from the project root with the venv active.
-
-### Step 1 — Extract targeted chapters from IBM manuals
+### Step 2: Extract targeted chapters
 
 ```bash
 python scripts/extract_chapters.py
 ```
 
-Reads raw PDFs from `corpus/raw/`, extracts targeted chapters,
-writes focused PDFs to `corpus/extracted/`.
+Writes four focused PDFs to `corpus/extracted/`. Expected pages: 527, 83, 140, 161. Any
+`[WARN]` or `[ERROR]` line means a page range does not fit the source edition. Skip this step
+if `corpus/extracted/` already holds the four PDFs.
 
-Run once. Re-run only if raw PDFs change.
-
-Skip extraction if the four required PDFs already exist in `corpus/extracted/`.
-If extraction is needed, the script expects these exact source filenames and
-the editions/page ranges configured in `scripts/extract_chapters.py`:
-
-| Input in `corpus/raw/` | Output in `corpus/extracted/` |
-|---|---|
-| `icea100_v3r2.pdf` | `dfsort_apg_extract.pdf` |
-| `idau100_v3r2.pdf` | `dfsmdfp_utilities_extract.pdf` |
-| `ieab600_v2r3.pdf` | `mvs_jcl_reference_extract.pdf` |
-| `idai200_v2r4.pdf` | `idcams_extract.pdf` |
-
-Verify the physical page ranges before using a different manual edition.
-The script can print missing-file errors and still reach its completion
-message; check that all four expected output files were actually produced.
-
-### Step 2 — Ingest corpus into ChromaDB
+### Step 3: Ingest into ChromaDB
 
 ```bash
-python scripts/ingest_corpus.py
+python scripts/ingest_corpus.py            # keeps an existing collection
+python scripts/ingest_corpus.py --reset    # deletes the collection and rebuilds
 ```
 
-Reads the four PDFs listed above from `corpus/extracted/` and
-`dfsort_patterns.txt`, `idcams_patterns.txt`, and `iebgener_patterns.txt`
-from `corpus/synthetic/`, as configured in the script's file maps.
-Splits into 1000-character overlapping chunks.
-Generates embeddings using `all-MiniLM-L6-v2`.
-Loads everything into ChromaDB at `corpus/vectordb/`.
+Splits text into 1,000-character chunks with 200-character overlap, embeds each chunk with
+`all-MiniLM-L6-v2` on CPU, and stores chunks in `corpus/vectordb/`. The first run downloads
+the model (about 90 MB). Expect about 5 minutes on a 2-core Codespace and about 2,885 chunks
+for the current corpus.
 
-First run downloads the embedding model (~90MB).
-Processing ~900 pages takes approximately 5-15 minutes.
-
-Key settings at the top of the script:
-
-| Setting | Default | Effect |
+| Setting (top of script) | Default | Effect |
 |---|---|---|
-| `RESET_DATABASE` | `False` | Keep the existing collection; use `--reset` for an explicit rebuild |
+| `RESET_DATABASE` | `False` | Keep the collection; `--reset` forces a rebuild |
 | `CHUNK_SIZE` | `1000` | Characters per chunk |
-| `CHUNK_OVERLAP` | `200` | Overlap between chunks |
+| `CHUNK_OVERLAP` | `200` | Overlap between consecutive chunks |
 
-Use `python scripts/ingest_corpus.py --reset` only when the existing collection
-must be rebuilt. That option deletes the current collection before ingesting it.
+Confirm the collection:
 
-A normal rerun repairs interrupted ingestion without resetting the collection.
-Each chunk records a document fingerprint and expected chunk count; a source
-is complete only when every expected chunk ID is present with consistent
-metadata. Unchanged complete sources are skipped. Partial, legacy, or changed
-sources are rebuilt individually, preserving other sources. Existing collections
-created before this manifest was added receive a one-time rebuild per source
-the next time ingestion runs.
+```bash
+python -c "import chromadb; print(chromadb.PersistentClient(path='corpus/vectordb').get_collection('juia_corpus').count())"
+```
 
-
-### Step 3 — Verify retrieval quality
+### Step 4: Verify retrieval
 
 ```bash
 python scripts/verify_rag.py
 ```
 
-Runs 18 test queries covering all 7 source documents.
-Prints relevance scores and source matches to screen.
-Writes full report to `outputs/rag_verification_report.txt`.
+Runs 18 queries across all seven sources, prints scores and source matches, and writes
+`outputs/rag_verification_report.txt`. Pass criterion: at least 80% of queries rated GOOD or
+better. Reference result: 18 of 18 GOOD or better, 16 to 17 of 18 with the expected source on
+top. If scores fall, raise `CHUNK_SIZE` to 1200 and re-ingest with `--reset`.
 
-Check that all seven configured sources are present with nonzero chunk counts.
-Verification prints ratings and source hits for review; it does not enforce
-the quality target with a failing process exit code. Ingestion also prints
-missing-source errors and continues, so a completion message alone does not
-confirm that the whole corpus was loaded.
+---
 
-**Healthy output**: 80%+ queries rated GOOD or EXCELLENT with correct
-source match. If results are poor, increase `CHUNK_SIZE` to 1200 in
-`ingest_corpus.py` and re-ingest.
-
-### Optional phase checks: exact order, inputs, and outputs
-
-The five `scripts/test_*.py` files are sample phase drivers. Run them in this
-order when you want to inspect each phase separately. Only the parser is
-fully offline. The decoder needs the populated corpus/model and API key;
-generation and validation need the API key and make live API calls. Output
-assembly uses local files. Use the full application environment for these
-drivers.
-
-| Order | Command | Inputs | Expected output/check |
-|---|---|---|---|
-| 1 | `python scripts/test_parser.py` | `jcl/TEST.jcl`, `cntl/WIREEXT.cntl`, `cntl/WIRESPL.cntl` | Console only: nine steps; 3 IDCAMS, 3 DFSORT, 2 IEBGENER, 1 PROGRAM; no unresolved external SYSIN |
-| 2 | `python scripts/test_decoder.py` | Same JCL/CNTL, corpus/model, `ANTHROPIC_API_KEY` | `outputs/test_jcl_decoded.json`: nine step entries, normally six decoded and three skipped; no decode errors |
-| 3 | `python scripts/test_generator.py` | Decoded JSON from step 2, original JCL/CNTL, API key | Up to six current files in `outputs/pyspark/`; with successful generation, the six filenames shown in [Sample Run Output](#sample-run-output) |
-| 4 | `python scripts/test_validator.py` | Decoded JSON, original JCL/CNTL, generated `.py` files, API key | `outputs/validation_report.json`; inspect each step's status, issues, and correction history; code may be corrected in place |
-| 5 | `python scripts/test_output.py` | Decoded JSON, original JCL/CNTL, generated code, validation report | `outputs/test_jcl_migration_spec.md` and `outputs/test_jcl_lineage.mmd` |
-
-```bash
-python scripts/test_parser.py
-# Prepare/verify the corpus and provide the API key before continuing.
-python scripts/test_decoder.py
-python scripts/test_generator.py
-python scripts/test_validator.py
-python scripts/test_output.py
-```
-
-Inspect each phase's output before continuing. These drivers reuse shared
-filenames; existing files can be from an older run, and some error paths
-print an error and return without a nonzero exit code. Output assembly can
-also proceed without a validation report. Check the current phase's console
-summary, file timestamps, and JSON contents rather than treating file presence
-or exit code 0 as proof of success. If decoding or generation fails, stop and
-resolve it before using downstream reports.
-
-## End-to-end workflow
-
-### Required inputs
-
-| Input | Sample / expected format | Purpose |
-|---|---|---|
-| JCL job | `jcl/TEST.jcl`; one job per invocation | JOB identity, ordered EXEC steps, DD statements, and inline control cards |
-| External control cards | `cntl/WIREEXT.cntl` and `cntl/WIRESPL.cntl` for the sample | Resolve `SYS2.CNTL(WIREEXT)` and `SYS2.CNTL(WIRESPL)` locally; include every referenced control member for your own job |
-| Reference corpus | Populated `corpus/vectordb/`, collection `juia_corpus` | Retrieve utility documentation and examples |
-| Embedding model | `all-MiniLM-L6-v2`, downloaded on first use if needed | Embed retrieval queries locally |
-| API credentials | `ANTHROPIC_API_KEY` in the same shell/server environment | Live decoding, generation, validation, and correction |
-| Output directory | `outputs` by default; must be writable | Store run artifacts and the local SQLite run index |
-
-The conversion reads JCL and control-card text. It does not connect to z/OS,
-read the actual datasets named by DD statements, execute the JCL, or run the
-generated PySpark. Business data is required later for a separate Spark
-runtime test. No copybook or transaction-data argument is accepted by this CLI.
-
-For your own job, replace `jcl/TEST.jcl` with its path and `cntl` with its
-control-card folder. Member files can use `.cntl`, `.jcl`, `.txt`, or no
-extension; see the parser's resolution rules for ambiguous library/member
-names. Missing control cards must be resolved before interpreting the job as
-fully migrated.
-
-### Run one job and inspect the result
-
-From the project root, with dependencies installed, the vector database
-populated, and `ANTHROPIC_API_KEY` available in the environment:
+## 6. Convert a JCL job
 
 ```bash
 python -m agent.main jcl/TEST.jcl --cntl-folder cntl --output-folder outputs
 ```
 
-The backend performs **parse/classify -> retrieve/decode -> generate ->
-validate/correct -> check cross-step contracts -> write lineage/specification
-and save the result**. It prints phase progress followed by the result JSON;
-the whole console stream is not a JSON-only file. Copy `run_id` from the
-result and inspect the corresponding fresh run folder.
+Requires `ANTHROPIC_API_KEY` and a populated `corpus/vectordb/`.
 
-For example, in PowerShell, replacing `RUN_ID` with that value:
+### Inputs
 
-```powershell
-$runFolder = 'outputs/MYTEST/RUN_ID'
-$result = Get-Content -LiteralPath "$runFolder/result.json" -Raw | ConvertFrom-Json
-$result | Select-Object run_id, job_name, status, review_required, runtime_verified
-$result.step_statuses | Format-Table
-$result.errors
-$result.warnings
-$result.manual_steps
-$result.review_steps
-$result.cross_step_validation
-Get-Content -LiteralPath "$runFolder/validation.json" -Raw
+- A JCL file. Any path works; `jcl/TEST.jcl` is the regression sample (JOB name `MYTEST`,
+  nine steps).
+- Optional external SYSIN members in `--cntl-folder`.
+
+External SYSIN resolution: `//SYSIN DD DSN=LIB.NAME(MEMBER)` resolves to
+`cntl/MEMBER.cntl`. The resolver also tries `.jcl`, `.txt`, and no extension, and matches the
+member name in lower case. A sequential `DSN=A.B.C` resolves to `cntl/A.B.C.cntl`. An
+unresolved member marks the run `incomplete`.
+
+### Outputs
+
+Each invocation writes a new folder:
+
+```
+outputs/<job_name>/<run_id>/
+├── result.json          final status, per-step status, manual_steps, review_steps,
+│                        cross_step_validation, runtime_verified, validation_method
+├── decoded.json         structured decode for each step
+├── validation.json      per-step checks, issues, correction history, cross-step report
+├── lineage.mmd          Mermaid data lineage
+├── migration_spec.md    full migration specification
+└── pyspark/
+    ├── STEP010_IDCAMS.py
+    └── ...              one file per decoded step
 ```
 
-If setup failed before reports were generated, start with `result.json`;
-`validation.json` and the other artifacts may not exist for that run.
+`outputs/sessions.db` indexes the same results and is not tracked.
 
-| Artifact in the run folder | Expected contents |
+### Run status
+
+| Status | Condition |
 |---|---|
-| `result.json` | Run ID, JOB name, overall status, per-step statuses, errors/warnings, manual/review steps, cross-step report, and artifact paths |
-| `decoded.json` | JOB name and decoded/skipped step interpretations |
-| `validation.json` | Per-generated-step validation results and cross-step contract report |
-| `lineage.mmd` | Mermaid source for the job's dataset flow |
-| `migration_spec.md` | Assembled business rules, lineage, validation details, and code references |
-| `pyspark/*.py` | Generated utility implementations; skipped/manual steps do not get scripts |
+| `success` | No errors, no incomplete steps, no review steps |
+| `incomplete` | An external SYSIN is unresolved, or a PROGRAM step (or other step) remains a manual migration task |
+| `failed` | A setup, decode, generation, or validation error occurred |
 
-The sample has nine steps. If its six supported steps decode and generate
-successfully, expect six scripts: STEP010, STEP020, STEP030, STEP040, STEP070,
-and STEP090. STEP050 and STEP080 (dummy IEBGENER copies) and STEP060 (ACCTPAY
-program) are skipped and recorded as manual work. With no errors, this sample
-therefore finishes **`incomplete` with exit code 1**. Model/API/static-check
-errors or conflicting cross-step contracts can instead make it `failed`.
-The exact generated code and validation findings can vary between live calls.
-An older saved sample's `success` value is historical; use a fresh run to
-assess the current implementation.
+A step that still fails validation after three correction attempts is marked `REVIEW` and
+listed in `review_steps`. Its script requires human review before use. `jcl/TEST.jcl`
+contains a PROGRAM step, so `incomplete` is the expected status for that sample. Read
+`manual_steps` and `steps` in `result.json` for what remains.
 
-| Overall result | CLI exit code | Interpretation / next action |
-|---|---|---|
-| `success` | 0 | No errors or incomplete work recorded; still inspect `review_required` and `review_steps` |
-| `incomplete` | 1 | Inspect warnings, manual steps, unresolved controls, unsupported JCL, and UNVERIFIED cross-step contracts |
-| `failed` | 1 | Inspect `errors` and per-step statuses; fix setup/API/generation/validation/contract failures and rerun |
-
-Even `success` can contain `REVIEW` steps after correction retries and does
-not prove Spark execution. `runtime_verified` remains `false`. To accept the
-migration for execution, configure actual storage mappings, record layouts
-and encodings, keys, Spark/Delta dependencies, and representative input data;
-implement the manual steps, run the job steps in dependency order, and compare
-records, amounts, grouping, filtering, and output layouts with agreed expected
-results. This repository does not currently provide an automated Spark data
-execution/reconciliation command.
-
-### Local web interface
-
-Start the server from the project root:
-
-```bash
-python -m uvicorn web.app:app --host 127.0.0.1 --port 8000
-```
-
-Open `http://127.0.0.1:8000/`. Choose one `.jcl` job and optionally attach
-external CNTL members (`.jcl`, `.txt`, or `.cntl`). If no CNTL files are
-attached, the server uses the local `cntl/` folder. The interface shows recent
-runs, accepts a saved run ID, and exposes each run's steps, validation details,
-lineage flow, and artifacts. Viewing saved runs does not require an API key or
-vector database; creating a new conversion requires both. The server runs one
-conversion at a time and shows queued/running state without claiming per-step
-progress. Its live task state is in memory, while completed run results remain
-in `outputs/`.
-
-For the sample, select `jcl/TEST.jcl`; either attach both `WIREEXT.cntl` and
-`WIRESPL.cntl`, or attach none to use the local `cntl/` folder. If you attach
-any CNTL files, they replace the local folder for that task, so supply every
-member the job needs. Submit the conversion, wait for the queued/running task
-to finish, then open its saved run. Check the same statuses and artifacts as
-in the CLI workflow; the sample's manual steps still make it incomplete.
-An HTTP readiness response or a saved-run page alone does not verify live
-model access or a successful conversion. Stop the local server with Ctrl+C.
-
-The design and route contract are in `docs/frontend-design.md`. The
-interface is intended for local use; bind to `127.0.0.1` unless a separate
-deployment adds access controls.
-
-Each invocation writes to `outputs/<job_name>/<run_id>/`, including generated
-PySpark files, decoded and validation JSON, a Mermaid diagram, and a migration
-specification. Each run also has a `result.json`, including runs that fail
-before generation. The SQLite index at `outputs/sessions.db` stores the same
-structured result. Run folders can be committed, but the mutable SQLite index
-is Git-ignored. To retrieve a completed, incomplete, or failed run:
+### Retrieve a saved run
 
 ```bash
 python -m agent.main --get-run RUN_ID --output-folder outputs
 ```
 
-If the local SQLite index is missing, retrieval searches committed run folders
-for the matching `result.json`. The generated PySpark files are conversion
-artifacts for review. A run's validation status does not establish that the
-scripts execute together against a configured Spark and Delta environment.
-The result records `runtime_verified: false` and
-`validation_method: model_review_and_static_checks` until a separate Spark run
-has verified behavior against representative data.
+If the SQLite index is missing, the lookup searches run folders for a matching `result.json`.
 
-To convert a folder of JCL files sequentially, use the platform wrapper.
-Both wrappers scan recursively for `.jcl` files, continue after a failed or
-incomplete job, and exit nonzero if any job did not succeed. They default to
-`jcl/`. Each job still gets
-its own run folder; batch console logs and a summary are written under
-`outputs/batch_logs/<batch-id>/` by default.
-
-The PowerShell wrapper writes `summary.csv`; the Bash wrapper writes
-`summary.tsv`. Both include each input path, exit code, and numbered console
-log path. A batch exits 1 if any job is incomplete or failed, including the
-expected manual work in `TEST.jcl`; inspect each run's `result.json` to tell
-those outcomes apart.
+### Convert a folder of jobs
 
 ```bash
-# Linux / Codespaces (after activating the virtual environment)
+# Linux / Codespaces
 bash scripts/run_all_jcl.sh --jcl-folder jcl --cntl-folder cntl --output-folder outputs
 ```
-
 ```powershell
-# Windows PowerShell (after activating the virtual environment)
+# Windows PowerShell
 .\scripts\run_all_jcl.ps1 -JclFolder jcl -CntlFolder cntl -OutputFolder outputs
 ```
 
-An explicit JCL folder is optional when using either default folder. CNTL
-members are resolved from the single CNTL folder as each JCL is processed;
-they do not need separate invocations.
+Scans recursively for `.jcl` files and processes them one at a time. A failed or incomplete
+job does not stop the batch. The script exits nonzero if any job is not `success`. Logs and a
+summary go to `outputs/batch_logs/<batch-id>/`. CNTL members resolve from the single CNTL
+folder for every job.
 
-### Why the TEST.jcl sample is used in tests
+### API usage
 
-`jcl/TEST.jcl` is a fixed regression input. The automated
-tests assert its nine named steps, dataset lineage, generated-step counts, and
-`MYTEST` job identity; `tests/sample_steps.py` builds mocked decoder results
-from that JCL and the sample members in `cntl/`. This gives the tests a known
-expected result without requiring an API key, vector database, or a manually
-created decoded JSON fixture. The five older `scripts/test_*.py` phase drivers
-also hardcode that file and write to shared sample paths under `outputs/`.
-
-The production entry point does not require this filename. Pass any JCL file
-to `python -m agent.main`, or give a JCL folder to a batch wrapper. Moving or
-removing the sample requires updating the phase drivers and the tests that
-refer to it; adding a new production JCL does not require a new test script.
-
-The result status is `success`, `incomplete`, or `failed`. An unresolved
-external SYSIN or a PROGRAM/dummy IEBGENER step that remains a manual migration
-task marks the run incomplete; setup, decode, generation, or validation errors
-mark it failed. Inspect `manual_steps` and each entry in `steps` to see what
-still needs implementation. A step still failing validation after all three
-correction attempts is marked `REVIEW` and listed in `review_steps`; the run
-is `success` only when no other errors or incomplete steps remain. Such a
-script still requires human review before use. Each run owns its generated
-scripts and validation report; the main correction loop does not create source
-backups or `.validated` markers. Validation is a Claude and static review of
-generated code, not execution in Spark. The older `scripts/test_*.py` phase
-drivers write to shared sample paths under `outputs/`; use `python -m agent.main`
-for new job runs.
-
-The `cross_step_validation` field checks explicit generated path and primary
-key contracts for datasets shared between steps. It also flags known
-placeholder paths and two recognizable semantic hazards. Conflicting
-explicit contracts fail the run; relationships that cannot be checked from
-static source leave the run incomplete. The same cross-step report is saved in
-`validation.json`; recognized single-step hazards are also sent to the
-correction loop even if the model review says PASS. Dynamic storage mappings,
-full DataFrame schemas, and real input/output behavior still require a configured
-Spark integration test.
-
-For shared datasets, every participating generated step must expose a storage
-path. If any step declares a primary key, the remaining participants must
-declare it too. Missing declarations leave the contract UNVERIFIED even when
-two other steps agree; explicit conflicts still fail the run.
-
-Control-card DD concatenations are preserved in JCL order, including mixed
-inline records and external members. Every member must resolve before a
-step can be generated. ICETOOL USING(xxxx) control DDs (xxxxCNTL) and
-supplied JNF1CNTL, JNF2CNTL, and SYMNAMES cards are resolved and included
-in decoding, generation, validation, and correction. Their contents and
-source datasets are recorded in control_cards in the decoded result.
-Missing or unresolved auxiliary cards mark the run incomplete before model
-calls. JOB-level COND parameters, including those on continuation lines,
-also mark the run incomplete because job-level conditional execution is
-not implemented.
-
-Inline parsing follows JES2 rules: DD * ends at the next JCL statement
-beginning with // even when a custom DLM is specified. Use DD DATA when //
-records are part of the input dataset. Explicit custom delimiters still end
-their corresponding in-stream dataset. See the
-[IBM DD * reference](https://www.ibm.com/docs/en/zos/3.1.0?topic=statement-parameter).
-
-DD DATA preserves records beginning with // as input data, including embedded
-JOB and EXEC cards, until its default or DLM delimiter. Parameter continuations
-are read before data starts. See the
-[IBM DD DATA reference](https://www.ibm.com/docs/en/zos/2.5.0?topic=statement-data-parameter).
-
-Recent runs merge the SQLite index and saved result folders, deduplicate by
-run ID, then apply the display limit. Copied runs remain visible after a new
-local run creates an index.
+For N decoded steps, one run makes at least 3N calls (decode, generate, validate) and at most
+about 9N calls (three correction rounds of two calls each). The nine-step sample has six
+decoded steps: about 18 to 54 calls. Steps with `SYSIN DD DUMMY` and PROGRAM steps make none.
 
 ---
 
-## RAG Corpus
+## 7. Web interface
 
-### IBM Manuals (extracted chapters only)
-
-| File | Manual | Pages Extracted |
-|---|---|---|
-| `dfsort_apg_extract.pdf` | DFSORT Application Programming Guide (SC23-6878) | 527 |
-| `dfsmdfp_utilities_extract.pdf` | DFSMSdfp Utilities (SC23-6864) | 83 |
-| `mvs_jcl_reference_extract.pdf` | MVS JCL Reference (SA23-1385) | 140 |
-| `idcams_extract.pdf` | DFSMS Access Method Services (SC23-6846) | 161 |
-
-Chapters selected cover: INCLUDE/OMIT/SORT/OUTFIL/OUTREC/INREC/JOINKEYS/ICETOOL
-for DFSORT; REPRO/DEFINE CLUSTER/DELETE/LISTCAT for IDCAMS; IEBGENER/IEBCOPY
-for utilities; DD/EXEC/DCB/DISP/IF-THEN-ELSE for JCL.
-
-Chapters excluded: installation, performance tuning, user exit routines,
-abend recovery, tape utilities — none contain control card business logic.
-
-### Synthetic Pattern Files
-
-| File | Patterns | Coverage |
-|---|---|---|
-| `dfsort_patterns.txt` | 14 | INCLUDE filters, OUTFIL splits, SORT/SUM aggregation, JOINKEYS, ICETOOL |
-| `idcams_patterns.txt` | 10 | REPRO load/extract/replace, DEFINE CLUSTER, DELETE/DEFINE, modal IF-THEN-ELSE |
-| `iebgener_patterns.txt` | 10 | Straight copy, GENERATE/RECORD field extraction, header/trailer, ICEGENER |
-
-Each pattern contains: actual control cards, record layout (offsets/lengths/formats),
-plain English business rule, PySpark or Python modern equivalent.
-
----
-
-## Development Status
-
-```
-Phase 0  Foundation (folder structure, venv, PDF extraction)  COMPLETE
-Phase 1  RAG Layer  (ChromaDB ingest + verification)          IMPLEMENTED; LOCAL DB REQUIRED
-Phase 2  JCL Parser (jcl_splitter + utility_classifier)       IMPLEMENTED
-Phase 3  Decoder    (RAG retrieval + Claude API decode)        IMPLEMENTED
-Phase 4  Generator  (PySpark code generation)                  IMPLEMENTED
-Phase 5  Validator  (Claude review + self-correction)          IMPLEMENTED
-Phase 6  Output     (md_writer + Mermaid diagram)              IMPLEMENTED
-Phase 7  Orchestrator (main.py + SQLite session memory)        IMPLEMENTED
-Phase 8  Frontend   (FastAPI + HTML interface)                 IMPLEMENTED
+```bash
+python -m uvicorn web.app:app --host 127.0.0.1 --port 8000
 ```
 
-The integrated backend has automated tests with mocked API calls. Live runs
-require a populated local vector database and `ANTHROPIC_API_KEY` in the
-runtime environment. Inspect each run's `result.json` and `validation.json`
-for its actual outcome; the presence of generated files alone does not mean
-all steps passed validation.
+Open `http://127.0.0.1:8000/`.
+
+- Select one `.jcl` job. Optionally attach CNTL members (`.jcl`, `.txt`, `.cntl`). Without
+  attachments the server uses the local `cntl/` folder.
+- The page lists recent runs, accepts a saved run ID, and shows steps, validation details,
+  lineage, and artifacts.
+- Viewing saved runs needs no API key and no vector database. Creating a conversion needs both.
+- One conversion runs at a time. The page shows queued or running state, not per-step progress.
+  Live task state is in memory; completed results persist in `outputs/`.
+- The interface is for local use. Keep the bind address at `127.0.0.1`. Adding any
+  deployment requires separate access controls.
+
+In Codespaces, open the forwarded URL from the Ports tab and keep port visibility Private. If
+the forwarded URL does not respond, start the server with `--host 0.0.0.0`.
+
+The design and route contract are in `docs/phase8-frontend-design.md`.
 
 ---
 
-## Utilities Supported
+## 8. Tests
 
-| Utility | PGM= values | Business logic decoded |
-|---|---|---|
-| DFSORT | `SORT`, `DFSORT` | INCLUDE/OMIT filters, SORT keys, OUTFIL splits, OUTREC/INREC reformatting, SUM aggregation, JOINKEYS joins |
-| ICETOOL | `ICETOOL` | SELECT, STATS, SPLICE, UNIQUE, SORT, COUNT operators |
-| IDCAMS | `IDCAMS` | REPRO (load/extract), DEFINE CLUSTER, DELETE, LISTCAT, modal IF-THEN-ELSE |
-| IEBGENER | `IEBGENER`, `ICEGENER` | Straight copy, GENERATE/RECORD field selection and reformatting |
-| IEBCOPY | `IEBCOPY` | Member SELECT/EXCLUDE, COPY/MERGE operations |
-
----
-
-## Sample Run Output
-
-For `jcl/TEST.jcl`, the JOB name is `MYTEST`. The
-orchestrator creates a fresh run folder each time:
-
-```text
-outputs/MYTEST/<run_id>/
-├── result.json
-├── decoded.json
-├── validation.json
-├── lineage.mmd
-├── migration_spec.md
-└── pyspark/
-    ├── STEP010_IDCAMS.py
-    ├── STEP020_IDCAMS.py
-    ├── STEP030_DFSORT.py
-    ├── STEP040_DFSORT.py
-    ├── STEP070_DFSORT.py
-    └── STEP090_IDCAMS.py
+```bash
+python -m unittest discover -s tests -t . -v
 ```
 
-The local `outputs/sessions.db` indexes run results and is not committed. The
-shared files in `outputs/`
-and `outputs/pyspark/` are from the older phase drivers. Automated tests
-build mocked decoder responses from the current sample JCL, so those shared
-files are not needed for the Phase 7 workflow or its test suite. A fresh
-conversion creates a new run ID and new scripts. Use the run's `decoded.json`
-and `result.json` when assessing that conversion. `--get-run` can read a
-committed `result.json` when the SQLite index is absent and resolves saved
-artifact paths against the current output folder when the run is opened from
-another checkout. A fresh run does not change artifacts in earlier run folders.
+The suite uses `unittest` and mocks the Claude API. It needs no API key and no vector
+database. Fixtures come from `jcl/TEST.jcl` and the members in `cntl/` through
+`tests/sample_steps.py`, which builds mocked decoder responses.
+
+Test modules cover, by name: parser contracts, JCL inputs, control-card integrity, AI response
+contracts, generator paths, correction loop, cross-step contract, lineage, output contract,
+orchestrator, run integrity, skipped results, ingestion recovery, and web routes.
+
+The tests assert the sample's nine named steps, dataset lineage, generated-step counts, and
+the `MYTEST` job identity. Moving or editing `jcl/TEST.jcl` requires updating them.
 
 ---
 
-## Notes
+## 9. Legacy phase drivers
 
-- Parsing, vector retrieval, and artifact writing run locally. Decoding,
-  generation, correction, and validation send relevant content to Anthropic.
-- The embedding model may be downloaded from Hugging Face on first use.
-- `.env` and `corpus/vectordb/` are Git-ignored; API keys belong in the
-  runtime environment or a secret manager.
+Five scripts predate the orchestrator. Each runs one stage against `jcl/TEST.jcl` and
+reads or writes shared files under `outputs/`. They are for stage-by-stage debugging. Use
+`python -m agent.main` for new jobs.
+
+| Order | Script | Needs | Produces |
+|---|---|---|---|
+| 1 | `scripts/test_parser.py` | JCL, `cntl/` | Console report of parsed and classified steps |
+| 2 | `scripts/test_decoder.py` | API key, vector database | Decoded JSON in `outputs/` |
+| 3 | `scripts/test_generator.py` | Decoded JSON, API key | `outputs/pyspark/STEP*_*.py` |
+| 4 | `scripts/test_validator.py` | Generated files, decoded JSON, API key | `outputs/validation_report.json` |
+| 5 | `scripts/test_output.py` | Decoded JSON, validation report, generated files | Spec and lineage files in `outputs/` |
+
+Run them in order. Each reads the previous script's files. After `test_generator.py`, check
+that each generated file closes cleanly: `tail -n 3 outputs/pyspark/*.py`. To force a full
+re-validation, delete the markers first: `rm -f outputs/pyspark/*.validated`.
+
+---
+
+## 10. Reference
+
+### Supported utilities
+
+| Utility | `PGM=` values | Decoded |
+|---|---|---|
+| DFSORT | `SORT`, `DFSORT` | INCLUDE / OMIT filters, SORT keys, OUTFIL splits, OUTREC / INREC reformatting, SUM aggregation, JOINKEYS |
+| ICETOOL | `ICETOOL` | SELECT, STATS, SPLICE, UNIQUE, SORT, COUNT |
+| IDCAMS | `IDCAMS` | REPRO, DEFINE CLUSTER, DELETE, LISTCAT, modal IF-THEN-ELSE |
+| IEBGENER | `IEBGENER`, `ICEGENER` | Straight copy; GENERATE / RECORD field selection |
+| IEBCOPY | `IEBCOPY` | Member SELECT / EXCLUDE, COPY / MERGE |
+
+### SYSIN sources recorded per step
+
+| Value | Meaning |
+|---|---|
+| `inline` | Control cards read from the JCL (`DD *`) |
+| `external_resolved` | Member found in `cntl/` |
+| `external_unresolved` | Member not found; the step is not decoded |
+| `dummy` | `DD DUMMY`; no control cards |
+| `none` | The step has no SYSIN DD |
+
+### Repository layout
+
+```
+juia/
+├── agent/
+│   ├── main.py                orchestrator and command-line entry point
+│   ├── parser/                JCL splitter, utility classifier
+│   ├── decoder/               RAG retrieval, Claude decoding
+│   ├── generator/             PySpark generation
+│   ├── validator/             model review, correction loop, cross-step checks
+│   ├── memory/                SQLite run store
+│   └── output/                Markdown spec, Mermaid lineage
+├── web/                       FastAPI app and static front end
+├── docs/                      front-end design and route contract
+├── scripts/
+│   ├── extract_chapters.py    corpus: slice manuals
+│   ├── ingest_corpus.py       corpus: chunk, embed, store
+│   ├── verify_rag.py          corpus: retrieval check
+│   ├── test_parser.py ... test_output.py    legacy phase drivers
+│   ├── run_all_jcl.sh         batch wrapper (Bash)
+│   └── run_all_jcl.ps1        batch wrapper (PowerShell)
+├── tests/                     unittest suite
+├── jcl/                       DATE.jcl, IFTRAIL.jcl, TEST.jcl
+├── cntl/                      external SYSIN members for the samples
+├── corpus/
+│   ├── README.md              manual sources and editions
+│   ├── raw/                   downloaded manuals (not tracked)
+│   ├── extracted/             excerpt PDFs (not tracked)
+│   ├── synthetic/             annotated pattern files (tracked)
+│   └── vectordb/              ChromaDB data (not tracked)
+├── outputs/                   per-run results, batch logs, SQLite index
+├── requirements.txt           direct dependencies
+├── requirements.lock          exact versions from a working environment
+└── README.md
+```
+
+### Corpus contents
+
+| Excerpt | Source manual | Release | Pages extracted |
+|---|---|---|---|
+| `dfsort_apg_extract.pdf` | DFSORT Application Programming Guide | z/OS 3.2 | 527 |
+| `dfsmdfp_utilities_extract.pdf` | DFSMSdfp Utilities | z/OS 3.2 | 83 |
+| `mvs_jcl_reference_extract.pdf` | MVS JCL Reference | z/OS 2.3 | 140 |
+| `idcams_extract.pdf` | DFSMS Access Method Services Commands | z/OS 2.4 | 161 |
+
+Selected chapters cover INCLUDE, OMIT, SORT, SUM, OUTFIL, INREC, OUTREC, JOINKEYS, and
+ICETOOL for DFSORT; REPRO, DEFINE CLUSTER, DELETE, LISTCAT, and modal commands for IDCAMS;
+IEBGENER and IEBCOPY; and DD, EXEC, DCB, DISP, and IF/THEN/ELSE for JCL. Excluded: installation,
+tuning, user exits, abend recovery, and tape utilities.
+
+| Synthetic file | Patterns | Coverage |
+|---|---|---|
+| `dfsort_patterns.txt` | 14 | INCLUDE filters, OUTFIL splits, SORT / SUM, JOINKEYS, ICETOOL |
+| `idcams_patterns.txt` | 10 | REPRO load / extract / replace, DEFINE CLUSTER, DELETE / DEFINE, modal IF-THEN-ELSE |
+| `iebgener_patterns.txt` | 10 | Straight copy, GENERATE / RECORD, header and trailer, ICEGENER |
+
+Each pattern holds the control cards, the record layout, the business rule, and a modern
+equivalent.
+
+---
+
+## 11. Known limitations
+
+- **Generated code is not executed.** Validation is a model review plus static checks. Run
+  the scripts against representative data in a configured Spark environment before use.
+- **Character sort order differs.** DFSORT sorts and compares CH fields in EBCDIC collating
+  sequence: lowercase, then uppercase, then digits. Spark string sorting on UTF-8 orders
+  digits, then uppercase, then lowercase. Mixed alphanumeric keys sort differently after
+  transcoding unless the code sorts on EBCDIC-encoded bytes.
+- **Equal-key order is not preserved.** DFSORT's EQUALS / NOEQUALS options govern it. Spark
+  `orderBy` guarantees no stable order across partitions.
+- **Numeric preconditions.** Generated functions expect packed-decimal and zoned-decimal
+  fields already decoded to numbers, and character fields already transcoded. Invalid PD or
+  ZD data is a data-exception condition on the mainframe; a Spark cast yields null and a
+  filter then drops the row.
+- **Partial record layouts.** Only fields referenced by the control cards are described.
+  Full layouts need copybooks.
+- **VSAM semantics.** KSDS and ESDS operations map to table operations. Key-sequenced access
+  behavior has no direct equivalent.
+- **PROGRAM steps** are not decoded.
+- **Corpus editions are mixed** (z/OS 3.2, 2.3, and 2.4 manuals). Behavior documented for
+  one release may differ in another.
+- **Single-user web server.** One conversion at a time, local use only.
+- **Model name is fixed in source** (`claude-sonnet-4-6` as configured), and token usage is
+  not yet recorded per run.
+
+### Planned work
+
+- Executed semantic tests: expected outputs for each supported statement, run against the
+  generated functions, gating `runtime_verified`.
+- Single configurable model setting, per-call usage logging, explicit client timeouts.
+- Continuous integration running the unit suite on every push.
+- Web hardening checks: filename sanitising, run ID validation, artifact path containment,
+  upload size limits.
+- Move the legacy phase drivers out of `scripts/` test-style names.
+- Track only curated example runs under `outputs/`.
+
+---
+
+## 12. Data handling and security
+
+- Control cards, JCL content, and generated code are sent to Anthropic during decode,
+  generation, correction, and validation. Use synthetic or approved JCL only.
+- Parsing, vector retrieval, and artifact writing run locally. The embedding model downloads
+  from Hugging Face on first use.
+- `ANTHROPIC_API_KEY` belongs in the process environment or a secret manager. `.env` is
+  git-ignored but is not read by the application. Never commit credentials.
+- The web server has no authentication. Bind it to `127.0.0.1`.
+- IBM manuals and excerpts derived from them are not redistributed. `corpus/raw/` and
+  `corpus/extracted/*.pdf` are git-ignored.
+- Run folders under `outputs/` contain generated code and decoded business rules. Review them
+  before sharing.
+
+---
+
+## 13. Troubleshooting
+
+| Symptom | Cause | Action |
+|---|---|---|
+| `CERTIFICATE_VERIFY_FAILED` downloading the model | Corporate proxy re-signs HTTPS | Run in Codespaces, or download the model files in a browser and point `EMBEDDING_MODEL_NAME` in `scripts/ingest_corpus.py` and the retriever at the local folder |
+| Key check prints `MISSING` in Codespaces | Secret added after the codespace started, or not attached to the repo | Attach the secret to the repo; restart the codespace |
+| `Collection 'juia_corpus' not found` | Knowledge base not built on this clone | `python scripts/ingest_corpus.py` |
+| `extract_chapters.py` prints `[WARN]` or wrong page counts | Manual edition differs from the one in `corpus/README.md` | Download the listed editions, or re-verify every page range |
+| Generated `.py` ends mid-statement | Output token limit too low | Raise the limit in the generator; regenerate |
+| `pip install` fails with a hash or no-matching-distribution error | Python version outside the tested one | Use Python 3.14.2 |
+| Run status is `incomplete` | Unresolved SYSIN, or a PROGRAM step | Read `manual_steps` in `result.json`; add missing members to `cntl/` |
+| Step marked `REVIEW` | Failed validation after three corrections | Review the script and `validation.json` manually |
+| Web page cannot be reached in Codespaces | Port not forwarded or bound to loopback | Ports tab, visibility Private; or `--host 0.0.0.0` |
+| `git push` returns Internal Server Error | GitHub incident | Check githubstatus.com; retry |
+
+---
+
+## 14. Development status
+
+| Phase | Component | State |
+|---|---|---|
+| 0 | Folder structure, environment, PDF extraction | Complete |
+| 1 | Knowledge base: ingestion and retrieval verification | Implemented; local database required |
+| 2 | JCL parser and utility classifier | Implemented |
+| 3 | Decoder: RAG retrieval and Claude decoding | Implemented |
+| 4 | PySpark generator | Implemented |
+| 5 | Validator: model review and correction loop | Implemented |
+| 6 | Output: Markdown spec and Mermaid lineage | Implemented |
+| 7 | Orchestrator and SQLite run store | Implemented |
+| 8 | FastAPI web interface | Implemented |
+
+Automated tests use mocked API calls. A live run's actual outcome is in its `result.json` and
+`validation.json`. The presence of generated files does not mean every step passed.
+
+---
+
+## 15. License and notices
+
+No license has been specified. All rights are reserved by the author until a `LICENSE` file is
+added.
+
+IBM, z/OS, DFSORT, DFSMS, and related product names are trademarks of IBM Corp. JUIA is not
+affiliated with or endorsed by IBM or Anthropic. IBM documentation is subject to IBM's terms;
+this repository does not redistribute it.
